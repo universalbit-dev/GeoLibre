@@ -21,8 +21,12 @@ jobs:
   deploy:
     name: Deploy collaboration relay to Cloudflare Workers
     runs-on: ubuntu-latest
+<<<<<<< HEAD
     timeout-minutes: 10
     if: github.ref == 'refs/heads/main'
+=======
+    environment: production
+>>>>>>> 006dd006 (Add production environment to deploy workflow)
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
