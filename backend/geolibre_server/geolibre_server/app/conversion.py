@@ -286,6 +286,7 @@ def quote_ident(value):
 
 con = duckdb.connect()
 con.execute("INSTALL spatial; LOAD spatial;")
+con.execute("SET geometry_always_xy = true;")
 
 if source_kind == "csv":
     lon = params["lon_column"]
@@ -454,6 +455,7 @@ def quote_ident(value):
 
 con = duckdb.connect()
 con.execute("INSTALL spatial; LOAD spatial;")
+con.execute("SET geometry_always_xy = true;")
 
 # Confirm the requested driver can actually be created by this spatial build so
 # an unsupported format fails with a clear, listed error instead of a raw GDAL
