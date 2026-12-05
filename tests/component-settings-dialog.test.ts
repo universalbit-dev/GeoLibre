@@ -1,6 +1,7 @@
 import {
   act,
   fireEvent,
+  i18n,
   render,
   screen,
   useAppStore,
@@ -14,6 +15,9 @@ import { createElement } from "react";
 // Loaded after the harness so its CSS imports and Vite globals are handled.
 const { SettingsDialog, openSettingsSection } =
   await import("../apps/geolibre-desktop/src/components/layout/SettingsDialog");
+// The same post-harness import rule applies to the Tauri-backed credential module.
+const { setProjectCredentialsWritable } =
+  await import("../apps/geolibre-desktop/src/lib/project-credentials");
 
 type Section = Parameters<typeof openSettingsSection>[0];
 
@@ -44,7 +48,51 @@ function layoutSettings() {
   return useDesktopSettingsStore.getState().desktopSettings.layout;
 }
 
+// Each section's heading, used to check that exactly that section renders.
+const SECTION_TITLE_KEYS: Record<Section, string> = {
+  language: "settings.languagePack.title",
+  map: "settings.map.constraintsTitle",
+  geoEditor: "settings.geoEditor.title",
+  layout: "settings.layout.title",
+  appearance: "settings.appearance.title",
+  interface: "settings.interface.title",
+  geocoding: "settings.geocoding.title",
+  ai: "settings.ai.title",
+  cloudStorage: "settings.cloudStorage.title",
+  environment: "settings.env.tokenTitle",
+  startup: "settings.startup.title",
+  updates: "settings.updates.title",
+};
+
+/** The text of every section heading (h3) in the open dialog. */
+function headings(dialog: HTMLElement): string[] {
+  return Array.from(dialog.querySelectorAll("h3"), (node) => node.textContent ?? "");
+}
+
 describe("SettingsDialog", () => {
+  for (const section of Object.keys(SECTION_TITLE_KEYS) as Section[]) {
+    it(`renders only the ${section} section when opened there`, () => {
+      // The Updates section is desktop-only; pretend to be Tauri for it.
+      if (section === "updates") {
+        Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+      }
+      try {
+        renderSettings();
+        const dialog = openAt(section);
+        const shown = headings(dialog);
+        for (const [other, key] of Object.entries(SECTION_TITLE_KEYS)) {
+          assert.equal(
+            shown.includes(i18n.t(key)),
+            other === section,
+            `${other} heading while showing ${section}`,
+          );
+        }
+      } finally {
+        delete (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+      }
+    });
+  }
+
   it("is closed until something opens it", () => {
     renderSettings();
 
@@ -69,7 +117,7 @@ describe("SettingsDialog", () => {
     // Toggling only edits the dialog's draft...
     assert.equal(layoutSettings().toolbarLabels, before);
 
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save Settings" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save settings" }));
 
     // ...Save commits it and closes the dialog.
     assert.equal(layoutSettings().toolbarLabels, !before);
@@ -97,8 +145,146 @@ describe("SettingsDialog", () => {
 
     const dialog = openAt("map");
     fireEvent.click(checkbox(dialog, "Restrict map bounds"));
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save Settings" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save settings" }));
 
     assert.equal(useAppStore.getState().preferences.map.restrictBounds, !before);
+  });
+
+  it("does not promise project keychain storage when desktop hydration failed", () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    setProjectCredentialsWritable(false);
+    try {
+      renderSettings();
+      const dialog = openAt("geocoding");
+      fireEvent.change(within(dialog).getByRole("combobox"), { target: { value: "mapbox" } });
+      assert.match(
+        dialog.textContent ?? "",
+        /project credential storage in the system keychain is unavailable/i,
+      );
+      assert.doesNotMatch(
+        dialog.textContent ?? "",
+        /Tokens and API keys you save in GeoLibre are stored in your system keychain/,
+      );
+      assert.doesNotMatch(dialog.textContent ?? "", /Keys are kept in your system keychain/);
+
+      fireEvent.click(within(dialog).getByRole("button", { name: "Environment" }));
+      assert.match(dialog.textContent ?? "", /saving a local project asks whether to keep/i);
+      assert.doesNotMatch(
+        dialog.textContent ?? "",
+        /Values marked secret are kept in your system keychain/,
+      );
+      setProjectCredentialsWritable(true);
+      fireEvent.click(within(dialog).getByRole("button", { name: "Geocoding" }));
+      assert.match(dialog.textContent ?? "", /Keys are kept in your system keychain/);
+      fireEvent.click(within(dialog).getByRole("button", { name: "Environment" }));
+      assert.match(
+        dialog.textContent ?? "",
+        /Values marked secret are kept in your system keychain/,
+      );
+    } finally {
+      setProjectCredentialsWritable(false);
+      delete (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    }
+  });
+});
+
+describe("GeoEditor settings form", () => {
+  it("saves the popup toggle and custom fields with the project", () => {
+    renderSettings();
+    const dialog = openAt("geoEditor");
+    fireEvent.click(checkbox(dialog, "Open feature properties after drawing"));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add field" }));
+    const fields = within(dialog).getAllByRole("textbox", { name: "Property name" });
+    fireEvent.change(fields[1], { target: { value: "category" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    const settings = useAppStore.getState().preferences.map.geoEditor;
+    assert.equal(settings?.showAfterDraw, false);
+    assert.equal(settings?.fields[1].name, "category");
+    assert.equal(settings?.fields[1].geometry, "all");
+  });
+  it("discards popup and field changes on Cancel", () => {
+    renderSettings();
+    const before = useAppStore.getState().preferences.map.geoEditor;
+    const dialog = openAt("geoEditor");
+    fireEvent.click(checkbox(dialog, "Open feature properties after drawing"));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add field" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    assert.deepEqual(useAppStore.getState().preferences.map.geoEditor, before);
+  });
+});
+
+it("keeps queued GeoEditor field additions instead of overwriting a pending update", () => {
+  renderSettings();
+  const dialog = openAt("geoEditor");
+  const add = within(dialog).getByRole("button", { name: "Add field" });
+  act(() => {
+    fireEvent.click(add);
+    fireEvent.click(add);
+  });
+  assert.deepEqual(
+    within(dialog)
+      .getAllByRole("textbox", { name: "Property name" })
+      .map((input) => (input as HTMLInputElement).value),
+    ["height", "attribute", "attribute_1"],
+  );
+});
+
+it("uses normalized names when finding a free GeoEditor field name", () => {
+  renderSettings();
+  const dialog = openAt("geoEditor");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Add field" }));
+  fireEvent.change(within(dialog).getAllByRole("textbox", { name: "Property name" })[1], {
+    target: { value: " attribute " },
+  });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Add field" }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save settings" }));
+  assert.deepEqual(
+    useAppStore.getState().preferences.map.geoEditor?.fields.map((field) => field.name),
+    ["height", "attribute", "attribute_1"],
+  );
+});
+
+describe("AI Providers Anthropic plan hint", () => {
+  it("explains Live MCP on web without a Startup settings jump button", () => {
+    renderSettings();
+    const dialog = openAt("ai");
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add profile" }));
+    const providerSelect = within(dialog).getByLabelText("Provider") as HTMLSelectElement;
+    fireEvent.change(providerSelect, { target: { value: "anthropic" } });
+
+    assert.match(dialog.textContent ?? "", /Using a Claude Pro or Max plan\?/);
+    const mcpLink = within(dialog).getByRole("link", { name: "MCP setup guide" });
+    assert.equal(mcpLink.getAttribute("href"), "https://geolibre.app/mcp/");
+    assert.equal(within(dialog).queryByRole("button", { name: "Open Startup settings" }), null);
+
+    fireEvent.change(providerSelect, { target: { value: "openai" } });
+    assert.doesNotMatch(dialog.textContent ?? "", /Using a Claude Pro or Max plan\?/);
+  });
+
+  it("jumps from Anthropic profile setup and editing to Startup settings on desktop", () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    try {
+      renderSettings();
+      const dialog = openAt("ai");
+
+      fireEvent.click(within(dialog).getByRole("button", { name: "Add profile" }));
+      const providerSelect = within(dialog).getByLabelText("Provider") as HTMLSelectElement;
+      fireEvent.change(providerSelect, { target: { value: "anthropic" } });
+
+      assert.match(dialog.textContent ?? "", /Allow AI agents to drive the map/);
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save profile" }));
+
+      // Editing the saved Anthropic profile shows the same Live MCP pointer.
+      fireEvent.click(within(dialog).getByRole("button", { name: "Edit" }));
+      assert.match(dialog.textContent ?? "", /Using a Claude Pro or Max plan\?/);
+      const openStartup = within(dialog).getByRole("button", { name: "Open Startup settings" });
+      fireEvent.click(openStartup);
+
+      assert.ok(headings(dialog).includes(i18n.t("settings.startup.title")));
+      assert.ok(within(dialog).getByRole("checkbox", { name: /Allow AI agents to drive the map/ }));
+    } finally {
+      delete (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    }
   });
 });

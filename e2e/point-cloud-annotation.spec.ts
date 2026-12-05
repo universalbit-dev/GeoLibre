@@ -1,8 +1,8 @@
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, test, type Page } from "@playwright/test";
-import { COPC_URL, waitForMap } from "./helpers";
+import { expect, test, type Page } from "./test";
+import { COPC_URL, dropGeoJson, layerRow, waitForMap } from "./helpers";
 
 /**
  * Point Cloud Annotation (opengeos/GeoLibre#2749): select LiDAR points with a
@@ -66,8 +66,8 @@ function readLas(buffer: Buffer): { count: number; format: number; classes: Map<
 }
 
 async function loadCopc(page: Page): Promise<void> {
-  await page.getByRole("button", { name: "Add Data", exact: true }).click();
-  await page.getByRole("menuitem", { name: "LiDAR Layer", exact: true }).click();
+  await page.getByRole("button", { name: "Add data", exact: true }).click();
+  await page.getByRole("menuitem", { name: "LiDAR layer", exact: true }).click();
   await page
     .getByRole("textbox", { name: "https://example.com/pointcloud.laz", exact: true })
     .fill(COPC_URL);
@@ -81,12 +81,12 @@ async function startSession(page: Page, options: { restored?: boolean } = {}) {
   if (options.restored) {
     // A restored project re-activates the plugin with its panel collapsed to
     // the right rail; the Plugins menu entry would toggle it off instead.
-    const rail = page.getByRole("button", { name: "Expand Point Cloud Annotation" });
+    const rail = page.getByRole("button", { name: "Expand Point cloud annotation" });
     await expect(rail).toBeVisible({ timeout: 30_000 });
     await rail.click();
   } else {
     await page.getByRole("button", { name: "Plugins", exact: true }).click();
-    await page.getByRole("menuitem", { name: "Point Cloud Annotation", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Point cloud annotation", exact: true }).click();
   }
   const start = page.getByTestId("pc-annotation-start");
   await expect(start).toBeEnabled({ timeout: 30_000 });
@@ -101,8 +101,8 @@ test.describe("point cloud annotation", () => {
     await captureSavedFiles(page);
     await waitForMap(page);
 
-    await page.getByRole("button", { name: "Add Data", exact: true }).click();
-    await page.getByRole("menuitem", { name: "LiDAR Layer", exact: true }).click();
+    await page.getByRole("button", { name: "Add data", exact: true }).click();
+    await page.getByRole("menuitem", { name: "LiDAR layer", exact: true }).click();
     await page
       .getByRole("textbox", { name: "https://example.com/pointcloud.laz", exact: true })
       .fill(COPC_URL);
@@ -111,7 +111,7 @@ test.describe("point cloud annotation", () => {
     await page.getByRole("button", { name: "Close panel", exact: true }).click();
 
     await page.getByRole("button", { name: "Plugins", exact: true }).click();
-    await page.getByRole("menuitem", { name: "Point Cloud Annotation", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Point cloud annotation", exact: true }).click();
     const start = page.getByTestId("pc-annotation-start");
     await expect(start).toBeEnabled({ timeout: 15_000 });
     await start.click();
@@ -297,8 +297,8 @@ test.describe("point cloud annotation", () => {
     await waitForMap(page);
     const chooserPromise = page.waitForEvent("filechooser");
     await page.getByRole("button", { name: "Project" }).click();
-    await page.getByRole("menuitem", { name: "Open From" }).click();
-    await page.getByRole("menuitem", { name: "File..." }).click();
+    await page.getByRole("menuitem", { name: "Open from" }).click();
+    await page.getByRole("menuitem", { name: "File…" }).click();
     await (await chooserPromise).setFiles(projectPath);
     await expect(
       page.locator('[data-testid="layer-row"][data-layer-name="1.2-with-color.copc.laz"]'),
@@ -312,8 +312,8 @@ test.describe("point cloud annotation", () => {
     // The exported LAZ opens in GeoLibre again (LAS 1.4, LASzip-compressed).
     const lazPath = join(dir, "annotated.laz");
     await writeFile(lazPath, laz!);
-    await page.getByRole("button", { name: "Add Data", exact: true }).click();
-    await page.getByRole("menuitem", { name: "LiDAR Layer", exact: true }).click();
+    await page.getByRole("button", { name: "Add data", exact: true }).click();
+    await page.getByRole("menuitem", { name: "LiDAR layer", exact: true }).click();
     await page.locator('input[type="file"][accept*=".laz"]').first().setInputFiles(lazPath);
     await expect(
       page.getByText(`${exported.toLocaleString("en-US")} points`, { exact: true }).first(),
@@ -360,6 +360,14 @@ test.describe("point cloud annotation", () => {
     await page.keyboard.press("+");
     await expect.poll(heightOf).toBeCloseTo(before + 0.2, 1);
 
+    // Review status and a free-form attribute.
+    await boxes.locator('[data-status="1"]').selectOption("reviewed");
+    await boxes.locator('[data-attributes="1"] summary').click();
+    await boxes.locator('[data-attribute-key="1"]').fill("make");
+    await boxes.locator('[data-attribute-value="1"]').fill("Ford");
+    await boxes.locator('[data-attribute-add="1"]').click();
+    await expect(boxes.locator('[data-attributes="1"] summary')).toHaveText("Attributes (1)");
+
     // Export the box as GeoJSON: one closed footprint with class and extent.
     await page.getByTestId("pc-annotation-export-cuboids-geojson").click();
     await expect.poll(() => savedFile(page, "1.2-with-color-boxes.geojson")).not.toBeNull();
@@ -369,6 +377,8 @@ test.describe("point cloud annotation", () => {
     expect(geojson.features).toHaveLength(1);
     expect(geojson.features[0].properties?.classification).toBe(6);
     expect(geojson.features[0].geometry.coordinates[0]).toHaveLength(5);
+    expect(geojson.features[0].properties?.status).toBe("reviewed");
+    expect(geojson.features[0].properties?.make).toBe("Ford");
     const saved = geojson.features[0].properties!;
 
     // Save and reopen: the box comes back with the same size.
@@ -391,13 +401,16 @@ test.describe("point cloud annotation", () => {
     await waitForMap(page);
     const chooserPromise = page.waitForEvent("filechooser");
     await page.getByRole("button", { name: "Project" }).click();
-    await page.getByRole("menuitem", { name: "Open From" }).click();
-    await page.getByRole("menuitem", { name: "File..." }).click();
+    await page.getByRole("menuitem", { name: "Open from" }).click();
+    await page.getByRole("menuitem", { name: "File…" }).click();
     await (await chooserPromise).setFiles(projectPath);
     await startSession(page, { restored: true });
     await expect(page.getByTestId("pc-annotation-cuboids").locator('[data-box="1"]')).toContainText(
       `${Number(saved.length_m).toFixed(1)} × ${Number(saved.width_m).toFixed(1)}`,
     );
+    const restored = page.getByTestId("pc-annotation-cuboids");
+    await expect(restored.locator('[data-status="1"]')).toHaveValue("reviewed");
+    await expect(restored.locator('[data-attributes="1"] summary')).toHaveText("Attributes (1)");
   });
 
   test("pre-labels with a Whitebox classifier as one undoable edit", async ({ page }) => {
@@ -619,5 +632,212 @@ test.describe("point cloud annotation", () => {
     const project = JSON.parse((await savedFile(page, (await findProject())!))!.toString("utf8"));
     const state = project.plugins.settings["geolibre-point-cloud-annotation"];
     expect(state.instances.map((entry: { url: string }) => entry.url)).toEqual([COPC_URL]);
+  });
+  test("draws 3D vectors snapped to points, exports GeoJSON and saves them", async ({ page }) => {
+    test.setTimeout(120_000);
+    await captureSavedFiles(page);
+    await waitForMap(page);
+    await loadCopc(page);
+    const start = await startSession(page);
+    const vectors = page.getByTestId("pc-annotation-vectors");
+    // Click where points are actually drawn: opaque pixels of the LiDAR
+    // overlay canvas, in page coordinates, at least 30 px apart.
+    await expect(page.locator(".maplibre-gl-lidar-canvas canvas")).toHaveCount(1);
+    const scan = () =>
+      page.evaluate(() => {
+        const source = document.querySelector(
+          ".maplibre-gl-lidar-canvas canvas",
+        ) as HTMLCanvasElement;
+        const rect = source.getBoundingClientRect();
+        const scratch = document.createElement("canvas");
+        scratch.width = source.width;
+        scratch.height = source.height;
+        const ctx = scratch.getContext("2d")!;
+        ctx.drawImage(source, 0, 0);
+        const { data } = ctx.getImageData(0, 0, scratch.width, scratch.height);
+        const found: [number, number][] = [];
+        for (let y = 0; y < scratch.height; y += 3) {
+          for (let x = 0; x < scratch.width; x += 3) {
+            if (data[(y * scratch.width + x) * 4 + 3] > 200) {
+              const px = rect.left + (x * rect.width) / scratch.width;
+              const py = rect.top + (y * rect.height) / scratch.height;
+              if (found.every(([fx, fy]) => Math.hypot(fx - px, fy - py) > 30))
+                found.push([px, py]);
+            }
+          }
+        }
+        return found;
+      });
+    // The camera may still be settling after the session starts: wait until
+    // two scans a moment apart agree.
+    let points: [number, number][] = [];
+    await expect
+      .poll(async () => {
+        const first = await scan();
+        await page.waitForTimeout(300);
+        points = await scan();
+        return points.length >= 7 && JSON.stringify(first) === JSON.stringify(points);
+      })
+      .toBe(true);
+    expect(points.length).toBeGreaterThanOrEqual(7);
+
+    // Keypoint (K): one click.
+    await page.keyboard.press("k");
+    await page.mouse.click(...points[0]);
+    await expect(vectors.locator('[data-vector="1"]')).toContainText("Keypoint");
+
+    // Polyline (V): three clicks, Enter finishes.
+    await page.keyboard.press("v");
+    for (const point of points.slice(1, 4)) await page.mouse.click(...point);
+    await page.keyboard.press("Enter");
+    await expect(vectors.locator('[data-vector="2"]')).toContainText("Polyline");
+
+    // Polygon: three clicks and a double-click on the last one.
+    await page.locator('[data-vector-kind="polygon"]').click();
+    await page.mouse.click(...points[4]);
+    await page.mouse.click(...points[5]);
+    await page.mouse.dblclick(...points[6]);
+    await expect(vectors.locator('[data-vector="3"]')).toContainText("3D polygon");
+
+    await page.getByTestId("pc-annotation-export-vectors-geojson").click();
+    await expect.poll(() => savedFile(page, "1.2-with-color-vectors.geojson")).not.toBeNull();
+    const geojson = JSON.parse(
+      (await savedFile(page, "1.2-with-color-vectors.geojson"))!.toString("utf8"),
+    ) as GeoJSON.FeatureCollection;
+    expect(geojson.features.map((feature) => feature.geometry.type)).toEqual([
+      "Point",
+      "LineString",
+      "Polygon",
+    ]);
+    // Every vertex carries the elevation of the point it snapped to.
+    const line = geojson.features[1].geometry as GeoJSON.LineString;
+    expect(line.coordinates).toHaveLength(3);
+    for (const coordinate of line.coordinates) expect(Number.isFinite(coordinate[2])).toBe(true);
+    const ring = (geojson.features[2].geometry as GeoJSON.Polygon).coordinates[0];
+    expect(ring.length).toBeGreaterThanOrEqual(4);
+
+    // A double-click also closes a selection polygon (pointer events carry no
+    // click count, so this goes through the dblclick event).
+    await page.keyboard.press("g");
+    const map = (await page.locator(".maplibregl-canvas").boundingBox())!;
+    await page.mouse.click(map.x + 5, map.y + 5);
+    await page.mouse.click(map.x + map.width - 5, map.y + 5);
+    await page.mouse.click(map.x + map.width - 5, map.y + map.height - 5);
+    await page.mouse.dblclick(map.x + 5, map.y + map.height - 5);
+    await expect(page.getByTestId("pc-annotation-selected")).not.toHaveText("0 points selected");
+    await start.click();
+
+    await page.getByRole("button", { name: "Project" }).click();
+    await page.getByRole("menuitem", { name: "Save", exact: true }).click();
+    const strip = page.getByRole("button", { name: "Strip credentials", exact: true });
+    if (await strip.isVisible({ timeout: 3_000 }).catch(() => false)) await strip.click();
+    const findProject = () =>
+      page.evaluate(() =>
+        Object.keys(
+          (window as unknown as { __savedFiles: Record<string, number[]> }).__savedFiles,
+        ).find((name) => /\.geolibre(\.json)?$/.test(name)),
+      );
+    await expect.poll(findProject).toBeTruthy();
+    const project = JSON.parse((await savedFile(page, (await findProject())!))!.toString("utf8"));
+    const saved = project.plugins.settings["geolibre-point-cloud-annotation"].vectors;
+    expect(saved[0].url).toBe(COPC_URL);
+    expect(saved[0].items.map((item: { kind: string }) => item.kind)).toEqual([
+      "keypoint",
+      "polyline",
+      "polygon",
+    ]);
+  });
+  test("lifts polygon layer footprints onto points, one instance per polygon", async ({ page }) => {
+    test.setTimeout(120_000);
+    await waitForMap(page);
+    await loadCopc(page);
+    // Split the fitted view (which holds the whole cloud) into west and east
+    // halves, as a stand-in for SAM masks or building footprints.
+    await page.waitForTimeout(1_500);
+    const bbox = /BBox: ([-\d.]+), ([-\d.]+), ([-\d.]+), ([-\d.]+)/
+      .exec((await page.locator("footer").textContent()) ?? "")!
+      .slice(1)
+      .map(Number);
+    const [west, south, east, north] = bbox;
+    const mid = (west + east) / 2;
+    const ring = (x0: number, x1: number) => [
+      [x0, south],
+      [x1, south],
+      [x1, north],
+      [x0, north],
+      [x0, south],
+    ];
+    await dropGeoJson(
+      page,
+      "halves",
+      JSON.stringify({
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            properties: { side: "west" },
+            geometry: { type: "Polygon", coordinates: [ring(west, mid)] },
+          },
+          {
+            type: "Feature",
+            properties: { side: "east" },
+            geometry: { type: "Polygon", coordinates: [ring(mid, east)] },
+          },
+        ],
+      }),
+    );
+    await expect(layerRow(page, "halves")).toBeVisible({ timeout: 15_000 });
+    await startSession(page);
+    const hint = await page.getByTestId("pc-annotation-hint").textContent();
+    const loaded = Number(/: ([\d,]+) points loaded/.exec(hint ?? "")?.[1].replace(/,/g, ""));
+
+    const layerSelect = page.getByTestId("pc-annotation-lift-layer");
+    await layerSelect.focus();
+    await expect(layerSelect.locator("option")).toHaveText(["halves"]);
+    await page.getByTestId("pc-annotation-lift-select").click();
+    await expect(page.getByTestId("pc-annotation-status")).toContainText(
+      "inside 2 polygons of halves",
+    );
+    const selected = Number(
+      ((await page.getByTestId("pc-annotation-selected").textContent()) ?? "").replace(/\D/g, ""),
+    );
+    expect(selected).toBe(loaded);
+
+    await page.getByTestId("pc-annotation-target").selectOption("6");
+    await page.getByTestId("pc-annotation-lift-instances").click();
+    await expect(page.getByTestId("pc-annotation-status")).toContainText("Created 2 instances");
+    const rows = page.getByTestId("pc-annotation-objects").locator("[data-instance]");
+    await expect(rows).toHaveCount(2);
+    const counts = await rows.evaluateAll((nodes) =>
+      nodes.map((node) =>
+        Number(/([\d,]+) pts/.exec(node.textContent ?? "")?.[1].replace(/,/g, "")),
+      ),
+    );
+    expect(counts[0] + counts[1]).toBe(loaded);
+    expect(counts.every((count) => count > 0)).toBe(true);
+    // One undo removes both instances.
+    await page.getByTestId("pc-annotation-undo").click();
+    await expect(rows).toHaveCount(0);
+  });
+  test("loads the view at full detail so a session labels every point", async ({ page }) => {
+    test.setTimeout(120_000);
+    await waitForMap(page);
+    await loadCopc(page);
+    await page.getByRole("button", { name: "Plugins", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Point cloud annotation", exact: true }).click();
+    // The fitted view streams a coarse level of detail; full detail loads
+    // every node in view (here, the whole 1,065-point test cloud) and pins it.
+    await page.getByTestId("pc-annotation-full-detail").click();
+    await expect(page.getByTestId("pc-annotation-status")).toContainText(
+      "Loaded 1,065 points at full detail",
+      { timeout: 60_000 },
+    );
+    await expect(page.getByTestId("pc-annotation-release-detail")).toBeVisible();
+    const start = page.getByTestId("pc-annotation-start");
+    await start.click();
+    await expect(page.getByTestId("pc-annotation-hint")).toContainText("1,065 points loaded");
+    await start.click();
+    await page.getByTestId("pc-annotation-release-detail").click();
+    await expect(page.getByTestId("pc-annotation-release-detail")).toBeHidden();
   });
 });

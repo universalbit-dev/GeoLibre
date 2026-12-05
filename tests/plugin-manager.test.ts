@@ -6,7 +6,25 @@ import {
   getToolbarMenusSnapshot,
   registerToolbarMenu,
 } from "../packages/plugins/src/toolbar-menu-registry";
+import {
+  __resetRightPanelRegistryForTests,
+  getRightPanel,
+  registerRightPanel,
+} from "../packages/plugins/src/right-panel-registry";
+import {
+  __resetFloatingPanelRegistryForTests,
+  getFloatingPanel,
+  registerFloatingPanel,
+} from "../packages/plugins/src/floating-panel-registry";
+import {
+  ensureSharedDeckOverlay,
+  setPluginDeckLayers,
+  setSharedDeckLayers,
+} from "../packages/plugins/src/plugins/shared-deck-overlay";
 import type { GeoLibreAppAPI, GeoLibrePlugin } from "../packages/plugins/src/types";
+
+/** The panel a plugin hands to `registerRightPanel`. */
+type RightPanel = Parameters<NonNullable<GeoLibreAppAPI["registerRightPanel"]>>[0];
 
 const app = {} as GeoLibreAppAPI;
 
@@ -20,6 +38,81 @@ function testPlugin(patch: Partial<GeoLibrePlugin> = {}): GeoLibrePlugin {
     ...patch,
   };
 }
+
+describe("PluginManager map protocol ownership", () => {
+  const load = async () => ({ data: new ArrayBuffer(0) });
+
+  it("releases surviving protocols and rejects registration from stale scopes", () => {
+    const manager = new PluginManager();
+    const released: string[] = [];
+    const host = {
+      registerMapProtocol: (scheme: string) => () => released.push(scheme),
+    } as unknown as GeoLibreAppAPI;
+    let scoped!: GeoLibreAppAPI;
+    let dispose!: () => void;
+    manager.register(
+      testPlugin({
+        activate: (api) => {
+          if (!api.registerMapProtocol) throw new Error("Missing protocol registration");
+          scoped = api;
+          dispose = api.registerMapProtocol("manual", load);
+          api.registerMapProtocol("automatic", load);
+        },
+      }),
+    );
+    assert.equal(manager.activate("url-loader", host), true);
+    dispose();
+    dispose();
+    manager.deactivate("url-loader", host);
+    assert.deepEqual(released, ["manual", "automatic"]);
+    assert.throws(() => scoped.registerMapProtocol?.("stale", load), /active plugin/);
+  });
+
+  it("releases protocols when a plugin declines activation", () => {
+    const manager = new PluginManager();
+    let released = false;
+    const host = {
+      registerMapProtocol: () => () => {
+        released = true;
+      },
+    } as unknown as GeoLibreAppAPI;
+    manager.register(
+      testPlugin({
+        activate: (api) => {
+          api.registerMapProtocol?.("failed", load);
+          return false;
+        },
+      }),
+    );
+    assert.equal(manager.activate("url-loader", host), false);
+    assert.equal(released, true);
+  });
+
+  it("lets a plugin that stays active through a renderer swap keep registering", () => {
+    const manager = new PluginManager();
+    let renderer = "maplibre";
+    const host = {
+      getMapRenderer: () => renderer,
+      registerMapProtocol: () => () => undefined,
+    } as unknown as GeoLibreAppAPI;
+    let scoped!: GeoLibreAppAPI;
+    manager.register(
+      testPlugin({
+        sessionScoped: true,
+        engines: ["maplibre", "cesium"],
+        activate: (api) => {
+          scoped = api;
+        },
+      }),
+    );
+    manager.restoreProjectState(null, host);
+    assert.equal(manager.activate("url-loader", host), true);
+    renderer = "cesium";
+    manager.restoreProjectState(null, host);
+    assert.equal(manager.isActive("url-loader"), true);
+    assert.doesNotThrow(() => scoped.registerMapProtocol?.("after-swap", load));
+  });
+});
 
 describe("PluginManager exclusive groups", () => {
   it("deactivates the active sibling before activating another group member", () => {
@@ -747,6 +840,99 @@ describe("PluginManager toolbar menu scoping", () => {
     assert.deepEqual(seen, ["menu-plugin"]);
   });
 
+  it("tags registerMenuContribution with the activating plugin's id and name", () => {
+    const manager = new PluginManager();
+    const seen: Array<[string | undefined, string | undefined]> = [];
+    // Only the contribution registrar: a scope must still be built for it.
+    const mockApp = {
+      registerMenuContribution: (_c: unknown, ownerPluginId?: string, ownerName?: string) => {
+        seen.push([ownerPluginId, ownerName]);
+        return () => undefined;
+      },
+    } as unknown as GeoLibreAppAPI;
+
+    manager.register(
+      testPlugin({
+        id: "contrib-plugin",
+        name: "Contrib Plugin",
+        activate: (api) =>
+          void api.registerMenuContribution?.({
+            id: "contrib-plugin-processing",
+            menu: "processing",
+            items: [],
+          }),
+      }),
+    );
+    manager.activate("contrib-plugin", mockApp);
+
+    assert.deepEqual(seen, [["contrib-plugin", "Contrib Plugin"]]);
+  });
+
+  it("tags app.credentials calls with the calling plugin's id", () => {
+    const manager = new PluginManager();
+    const seen: Array<[string, string | undefined]> = [];
+    // Only `credentials`: a scope must still be built when nothing else needs one.
+    const mockApp = {
+      credentials: {
+        get: (name: string, ownerPluginId?: string) => {
+          seen.push([`get:${name}`, ownerPluginId]);
+          return "";
+        },
+        set: (name: string, _value: string, ownerPluginId?: string) => {
+          seen.push([`set:${name}`, ownerPluginId]);
+          return true;
+        },
+        location: () => "browser",
+      },
+    } as unknown as GeoLibreAppAPI;
+
+    manager.register(
+      testPlugin({
+        id: "cred-plugin",
+        activate: (api) => {
+          api.credentials?.set("token", "x");
+          api.credentials?.get("token");
+        },
+      }),
+    );
+    manager.activate("cred-plugin", mockApp);
+
+    assert.deepEqual(seen, [
+      ["set:token", "cred-plugin"],
+      ["get:token", "cred-plugin"],
+    ]);
+  });
+
+  it("binds app.readAllowedFile to the calling plugin's id", async () => {
+    const manager = new PluginManager();
+    const seen: Array<[string, string | undefined]> = [];
+    // Only `readAllowedFile`: a scope must still be built when nothing else needs one.
+    const mockApp = {
+      readAllowedFile: (path: string, ownerPluginId?: string) => {
+        seen.push([path, ownerPluginId]);
+        return Promise.resolve("ok");
+      },
+    } as unknown as GeoLibreAppAPI;
+
+    let read: Promise<string> | undefined;
+    manager.register(
+      testPlugin({
+        id: "file-plugin",
+        activate: (api) => {
+          // A plugin passing a second argument cannot pick another allowlist.
+          read = (api.readAllowedFile as (...args: string[]) => Promise<string>)(
+            "/etc/geolibre/app.cfg",
+            "other-plugin",
+          );
+        },
+      }),
+    );
+    manager.activate("file-plugin", mockApp);
+
+    assert.equal(await read, "ok");
+    assert.deepEqual(seen, [["/etc/geolibre/app.cfg", "file-plugin"]]);
+  });
+
   it("records the owner on the real registry when wired through activate", () => {
     // Guards the TypeScript-invisible contract between scopeAppToPlugin's cast
     // and the real registry's optional second parameter: drive the genuine
@@ -944,8 +1130,7 @@ describe("PluginManager panel auto-expand on restore", () => {
 
   it("deactivates an opted-in plugin when its native panel closes", async () => {
     const manager = new PluginManager();
-    let registeredPanel: Parameters<NonNullable<GeoLibreAppAPI["registerRightPanel"]>>[0] | null =
-      null;
+    let registeredPanel = null as RightPanel | null;
     const mockApp = {
       registerRightPanel: (panel: NonNullable<typeof registeredPanel>) => {
         registeredPanel = panel;
@@ -979,8 +1164,7 @@ describe("PluginManager panel auto-expand on restore", () => {
 
   it("deactivates an opted-in plugin when its panel close hook throws", async () => {
     const manager = new PluginManager();
-    let registeredPanel: Parameters<NonNullable<GeoLibreAppAPI["registerRightPanel"]>>[0] | null =
-      null;
+    let registeredPanel = null as RightPanel | null;
     const mockApp = {
       registerRightPanel: (panel: NonNullable<typeof registeredPanel>) => {
         registeredPanel = panel;
@@ -1007,9 +1191,44 @@ describe("PluginManager panel auto-expand on restore", () => {
 
     manager.activate("throwing-close-panel", mockApp);
     assert.ok(registeredPanel);
-    assert.throws(() => registeredPanel.onExplicitClose?.(), /close failed/);
+    const panel = registeredPanel;
+    assert.throws(() => panel.onExplicitClose?.(), /close failed/);
     await flushTimers(1);
     assert.equal(manager.isActive("throwing-close-panel"), false);
+  });
+
+  it("keeps a plugin re-activated after its own deactivate closed its panel", async () => {
+    const manager = new PluginManager();
+    let registeredPanel = null as RightPanel | null;
+    const mockApp = {
+      registerRightPanel: (panel: NonNullable<typeof registeredPanel>) => {
+        registeredPanel = panel;
+        return () => undefined;
+      },
+      deactivatePlugin: (id: string) => manager.deactivate(id, mockApp as GeoLibreAppAPI),
+    } as unknown as GeoLibreAppAPI;
+    manager.register(
+      testPlugin({
+        id: "swap-with-panel",
+        activate: (api) => {
+          api.registerRightPanel?.({
+            id: "swap-with-panel-content",
+            title: "Swap with panel",
+            deactivatePluginOnClose: true,
+            render: () => undefined,
+          });
+        },
+        // Like the docked Web Services plugins: deactivate closes the panel.
+        deactivate: () => registeredPanel?.onExplicitClose?.(),
+      }),
+    );
+
+    manager.activate("swap-with-panel", mockApp);
+    manager.deactivate("swap-with-panel", mockApp);
+    // A renderer swap re-activates before the deferred deactivation runs.
+    manager.activate("swap-with-panel", mockApp);
+    await flushTimers(1);
+    assert.equal(manager.isActive("swap-with-panel"), true);
   });
 
   it("leaves a plugin that persists its own collapsed state expanded", async () => {
@@ -1270,6 +1489,62 @@ describe("PluginManager plugin coordination", () => {
     assert.deepEqual(preference, [{ on: true }]);
   });
 
+  it("keeps a session-scoped plugin active through project loads and map swaps", () => {
+    const manager = new PluginManager();
+    const calls: string[] = [];
+    let renderer: "maplibre" | "cesium" | "mapbox" = "maplibre";
+    const api = { getMapRenderer: () => renderer } as GeoLibreAppAPI;
+    manager.register(
+      testPlugin({
+        id: "browser",
+        sessionScoped: true,
+        engines: ["maplibre", "cesium"],
+        activate: () => {
+          calls.push("activate:browser");
+        },
+        deactivate: () => {
+          calls.push("deactivate:browser");
+        },
+      }),
+    );
+    manager.register(
+      testPlugin({
+        id: "project-tool",
+        deactivate: () => {
+          calls.push("deactivate:project-tool");
+        },
+      }),
+    );
+    const empty = { manifestUrls: [], activePluginIds: [], mapControlPositions: {}, settings: {} };
+    manager.restoreProjectState(empty, api);
+    manager.activate("browser", api);
+    manager.activate("project-tool", api);
+    calls.length = 0;
+
+    // A project that lists neither plugin closes only the project's one.
+    manager.restoreProjectState(empty, api);
+    assert.equal(manager.isActive("browser"), true);
+    assert.equal(manager.isActive("project-tool"), false);
+    // A replaced map on a supported renderer leaves it running too.
+    renderer = "cesium";
+    manager.restoreProjectState(empty, api, { mapReplaced: true });
+    assert.equal(manager.isActive("browser"), true);
+    assert.deepEqual(calls, ["deactivate:project-tool"]);
+    // One it does not support still tears it down.
+    renderer = "mapbox";
+    manager.restoreProjectState(empty, api, { mapReplaced: true });
+    assert.equal(manager.isActive("browser"), false);
+  });
+
+  it("leaves a session-scoped plugin out of the saved active plugins", () => {
+    const manager = new PluginManager();
+    manager.register(testPlugin({ id: "browser", sessionScoped: true }));
+    manager.register(testPlugin({ id: "project-tool" }));
+    manager.activate("browser", app);
+    manager.activate("project-tool", app);
+    assert.deepEqual(manager.getProjectState().activePluginIds, ["project-tool"]);
+  });
+
   it("prevents recursive activation across coordinating plugins", async () => {
     const manager = new PluginManager();
     let firstCalls = 0;
@@ -1313,7 +1588,7 @@ describe("PluginManager plugin coordination", () => {
         return !manager.isActive(id);
       },
     } as GeoLibreAppAPI;
-    let closer: GeoLibreAppAPI | null = null;
+    let closer = null as GeoLibreAppAPI | null;
     manager.register(
       testPlugin({
         id: "closer",
@@ -1703,5 +1978,188 @@ describe("PluginManager restore onto a replaced map", () => {
     manager.restoreProjectState(state, app, { mapReplaced: true });
     assert.deepEqual(calls, ["activate", "deactivate", "activate"]);
     assert.equal(manager.isActive("dock"), true);
+  });
+
+  it("isolates throwing plugins during restoreProjectState and still notifies subscribers", () => {
+    const manager = new PluginManager();
+    const restored: string[] = [];
+    let notifications = 0;
+    manager.subscribe(() => {
+      notifications += 1;
+    });
+    manager.register(
+      testPlugin({
+        id: "throws-restore",
+        applyProjectState: () => {
+          throw new Error("bad state");
+        },
+        activate: () => {
+          throw new Error("bad activate");
+        },
+      }),
+    );
+    manager.register(
+      testPlugin({
+        id: "healthy",
+        applyProjectState: () => {
+          restored.push("state:healthy");
+        },
+        activate: () => {
+          restored.push("activate:healthy");
+        },
+      }),
+    );
+    notifications = 0;
+    manager.restoreProjectState(
+      {
+        manifestUrls: [],
+        activePluginIds: ["throws-restore", "healthy"],
+        mapControlPositions: {},
+        settings: { "throws-restore": { a: 1 }, healthy: { b: 2 } },
+      },
+      app,
+    );
+    assert.deepEqual(restored, ["state:healthy", "activate:healthy"]);
+    assert.equal(manager.isActive("throws-restore"), false);
+    assert.equal(manager.isActive("healthy"), true);
+    assert.ok(notifications > 0);
+  });
+
+  it("releases owned toolbar menus, right panels, and floating panels on deactivate", () => {
+    __resetToolbarMenuRegistryForTests();
+    __resetRightPanelRegistryForTests();
+    __resetFloatingPanelRegistryForTests();
+    try {
+      const manager = new PluginManager();
+      const hostApp = {
+        registerToolbarMenu,
+        registerRightPanel,
+        registerFloatingPanel,
+      } as unknown as GeoLibreAppAPI;
+      manager.register(
+        testPlugin({
+          id: "leaky-ui",
+          activate: (api) => {
+            api.registerToolbarMenu?.({ id: "leaky-menu", label: "Leaky", items: [] });
+            api.registerRightPanel?.({
+              id: "leaky-right",
+              title: "Leaky Right",
+              render: () => undefined,
+            });
+            api.registerFloatingPanel?.({
+              id: "leaky-float",
+              title: "Leaky Float",
+              render: () => undefined,
+            });
+          },
+          // Deliberately forgets to clean up any of its UI registrations.
+          deactivate: () => undefined,
+        }),
+      );
+      manager.activate("leaky-ui", hostApp);
+      assert.equal(getToolbarMenusSnapshot().entries.length, 1);
+      assert.ok(getRightPanel("leaky-right"));
+      assert.ok(getFloatingPanel("leaky-float"));
+
+      manager.deactivate("leaky-ui", hostApp);
+      assert.equal(getToolbarMenusSnapshot().entries.length, 0);
+      assert.equal(getRightPanel("leaky-right"), undefined);
+      assert.equal(getFloatingPanel("leaky-float"), undefined);
+    } finally {
+      __resetToolbarMenuRegistryForTests();
+      __resetRightPanelRegistryForTests();
+      __resetFloatingPanelRegistryForTests();
+    }
+  });
+});
+
+describe("PluginManager before-activate listeners", () => {
+  it("runs them for a plugin a project restore activates, as for an interactive activation", () => {
+    // The host loads a plugin's lazy stylesheet from this hook. A project
+    // opened on an engine whose map is ready at once (the globe) activates its
+    // plugins through the restore path, which used to skip it and left the
+    // plugin's panel unstyled.
+    const manager = new PluginManager();
+    const order: string[] = [];
+    manager.onBeforeActivate((id) => order.push(`before:${id}`));
+    for (const id of ["restored", "clicked"]) {
+      manager.register(testPlugin({ id, activate: () => void order.push(`activate:${id}`) }));
+    }
+    manager.restoreProjectState(
+      { manifestUrls: [], activePluginIds: ["restored"], mapControlPositions: {}, settings: {} },
+      app,
+    );
+    manager.activate("clicked", app);
+    assert.deepEqual(order, [
+      "before:restored",
+      "activate:restored",
+      "before:clicked",
+      "activate:clicked",
+    ]);
+  });
+});
+
+describe("PluginManager setDeckLayers scoping", () => {
+  type Props = { layers?: Array<{ id: string }> };
+  class FakeOverlay {
+    static current: FakeOverlay | undefined;
+    props: Props = {};
+    constructor() {
+      FakeOverlay.current = this;
+    }
+    setProps(props: Props) {
+      this.props = { ...this.props, ...props };
+    }
+  }
+  // The host's setDeckLayers takes the owner id the manager's scope injects.
+  const mockApp = {
+    getDeckGL: () => Promise.resolve({ mapbox: { MapboxOverlay: FakeOverlay } }),
+    getMap: () => ({}),
+    addMapControl: () => true,
+    removeMapControl: () => undefined,
+    setDeckLayers: (layers: never, ownerPluginId?: string) => {
+      if (ownerPluginId) setPluginDeckLayers(mockApp, ownerPluginId, layers);
+    },
+  } as unknown as GeoLibreAppAPI;
+  const layer = (id: string) => ({ id }) as never;
+  const drawn = () => FakeOverlay.current?.props.layers?.map((l) => l.id);
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  it("scopes plugin layers by id and clears them on deactivate", async () => {
+    await ensureSharedDeckOverlay(mockApp);
+    // Keep the overlay mounted so layer changes are observable.
+    setSharedDeckLayers("deckviz", [layer("host")]);
+    const manager = new PluginManager();
+    const apis: Record<string, GeoLibreAppAPI> = {};
+    for (const id of ["deck-a", "deck-b"]) {
+      manager.register(testPlugin({ id, activate: (api) => void (apis[id] = api) }));
+      manager.activate(id, mockApp);
+    }
+    apis["deck-a"].setDeckLayers?.([layer("a1")]);
+    apis["deck-b"].setDeckLayers?.([layer("b1")]);
+    await settle();
+    assert.deepEqual(drawn(), ["host", "a1", "b1"]);
+
+    apis["deck-a"].setDeckLayers?.([layer("a2")]);
+    assert.deepEqual(drawn(), ["host", "a2", "b1"], "a plugin replaces only its own layers");
+
+    manager.deactivate("deck-a", mockApp);
+    assert.deepEqual(drawn(), ["host", "b1"], "deactivation clears the plugin's layers");
+
+    // A late call from the deactivated plugin (a timer, a pending promise) is ignored.
+    apis["deck-a"].setDeckLayers?.([layer("late")]);
+    assert.deepEqual(drawn(), ["host", "b1"]);
+
+    manager.deactivate("deck-b", mockApp);
+    setSharedDeckLayers("deckviz", []);
+    assert.deepEqual(drawn(), []);
+  });
+
+  it("does not offer setDeckLayers where the host has none", () => {
+    const manager = new PluginManager();
+    let seen: GeoLibreAppAPI | undefined;
+    manager.register(testPlugin({ id: "no-deck", activate: (api) => void (seen = api) }));
+    manager.activate("no-deck", {} as GeoLibreAppAPI);
+    assert.equal(seen?.setDeckLayers, undefined);
   });
 });

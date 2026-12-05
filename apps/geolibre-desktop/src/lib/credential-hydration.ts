@@ -1,7 +1,8 @@
 /**
  * Desktop startup: loads credentials from the OS credential store into memory
  * and migrates legacy plaintext localStorage values into it (issue #1667).
- * `main.tsx` awaits this before rendering, so every consumer can keep reading
+ * `main.tsx` awaits this before rendering, so every consumer, including the
+ * plugin `app.credentials` API (plugin-owned tokens), can keep reading
  * the settings store, the PostGIS list and the share sign-in synchronously.
  * Every account is read in one call: with a locked keyring each separate read
  * shows its own unlock prompt, so a cancelled prompt would reappear.
@@ -28,10 +29,18 @@ import {
   postgresConnectionAccount,
   readBrowserPostgresConnections,
   readKeychainPostgresIds,
+  resumePostgresCredentialDeletions,
   setKeychainPostgresConnections,
   setPostgresKeychainWritable,
   type KeychainPostgresConnection,
 } from "./saved-postgres-connections";
+import {
+  mssqlConnectionAccount,
+  readSavedMssqlConnections,
+  setKeychainMssqlSecrets,
+  setMssqlKeychainWritable,
+  type MssqlStoredSecret,
+} from "./saved-mssql-connections";
 import {
   setPreservedLegacyCredentialSecrets,
   setSettingsKeychainWritable,
@@ -39,15 +48,38 @@ import {
   useDesktopSettingsStore,
 } from "../hooks/useDesktopSettings";
 import { desktopShareSessionAccounts, hydrateDesktopShareSession } from "./share-oauth";
+import {
+  hydrateProjectCredentials,
+  readProjectCredentialIndex,
+  setProjectCredentialsWritable,
+} from "./project-credentials";
+import { hydratePluginCredentials, readPluginCredentialIndex } from "./plugin-credentials";
 
 export async function hydrateDesktopCredentials(): Promise<void> {
   if (credentialStorageLocation() !== "keychain") return;
   let postgresIds: string[] | null;
+  const mssqlIds = readSavedMssqlConnections().map((profile) => profile.id);
   try {
     postgresIds = readKeychainPostgresIds();
   } catch (error) {
     reportCredentialStorageError(error);
     postgresIds = null;
+  }
+  // Not gated by shouldPersistDesktopSettings(): project credentials are
+  // unrelated to the shared-settings session.
+  let projectAccounts: string[] | null;
+  try {
+    projectAccounts = readProjectCredentialIndex();
+  } catch (error) {
+    reportCredentialStorageError(error);
+    projectAccounts = null;
+  }
+  let pluginAccounts: string[] | null;
+  try {
+    pluginAccounts = readPluginCredentialIndex();
+  } catch (error) {
+    reportCredentialStorageError(error);
+    pluginAccounts = null;
   }
   const settingsAccounts = shouldPersistDesktopSettings()
     ? desktopSettingsSecretAccounts(
@@ -57,29 +89,40 @@ export async function hydrateDesktopCredentials(): Promise<void> {
     : [];
   const accounts = [
     ...(postgresIds ?? []).map(postgresConnectionAccount),
+    ...mssqlIds.map(mssqlConnectionAccount),
     ...settingsAccounts,
     ...desktopShareSessionAccounts(),
+    ...(projectAccounts ?? []),
+    ...(pluginAccounts ?? []),
   ];
   // `null` means the read failed and was reported; nothing else touches the
   // keychain during hydration, so a dismissed unlock prompt stays dismissed.
-  let stored: Readonly<Record<string, string>> | null = {};
-  if (accounts.length > 0) {
-    try {
-      stored = await readSecureCredentials(accounts);
-    } catch (error) {
-      reportCredentialStorageError(error);
-      stored = null;
-    }
+  // The read is made even with no accounts (which never prompts): it is this
+  // page load's only one, so making it closes reads before plugins load.
+  let stored: Readonly<Record<string, string>> | null;
+  try {
+    stored = await readSecureCredentials(accounts);
+  } catch (error) {
+    reportCredentialStorageError(error);
+    stored = null;
   }
   try {
     await hydratePostgresConnections(postgresIds, stored);
+    await resumePostgresCredentialDeletions();
+    hydrateMssqlSecrets(mssqlIds, stored);
     await hydrateSettingsSecrets(stored);
+    hydrateProjectCredentials(projectAccounts, stored);
+    await hydratePluginCredentials(pluginAccounts, stored);
   } catch (error) {
     // Unforeseen failure: fall back to a session-only state that never writes
     // plaintext and never drops the legacy values.
     reportCredentialStorageError(error);
+    setMssqlKeychainWritable(false);
+    setKeychainMssqlSecrets({});
     setPostgresKeychainWritable(false);
     setSettingsKeychainWritable(false);
+    setProjectCredentialsWritable(false);
+    await hydratePluginCredentials(null, null);
     setKeychainPostgresConnections(withNewIds(readBrowserPostgresConnections()));
     const { secrets } = splitDesktopSettingsSecrets(
       useDesktopSettingsStore.getState().desktopSettings,
@@ -89,9 +132,38 @@ export async function hydrateDesktopCredentials(): Promise<void> {
   // Never rejects; a failure starts signed out with the credential warning.
   await hydrateDesktopShareSession(stored);
 }
+function hydrateMssqlSecrets(ids: string[], stored: Readonly<Record<string, string>> | null): void {
+  if (stored === null) {
+    setMssqlKeychainWritable(false);
+    setKeychainMssqlSecrets({});
+    return;
+  }
+  const secrets: Record<string, MssqlStoredSecret> = {};
+  for (const id of ids) {
+    const value = stored[mssqlConnectionAccount(id)];
+    if (!value) continue;
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (parsed && typeof parsed === "object") {
+        const item = parsed as Record<string, unknown>;
+        secrets[id] = {
+          ...(typeof item.password === "string" ? { password: item.password } : {}),
+          ...(typeof item.clientSecret === "string" ? { clientSecret: item.clientSecret } : {}),
+        };
+      }
+    } catch {
+      // Skip malformed credentials; reconnect can collect them again.
+    }
+  }
+  setKeychainMssqlSecrets(secrets);
+  setMssqlKeychainWritable(true);
+}
 
 function withNewIds(connections: string[]): KeychainPostgresConnection[] {
-  return connections.map((connection) => ({ id: crypto.randomUUID(), connection }));
+  return connections.map((connection) => ({
+    id: crypto.randomUUID(),
+    connection,
+  }));
 }
 
 async function hydratePostgresConnections(
@@ -200,7 +272,10 @@ async function hydrateSettingsSecrets(
     return;
   }
 
-  const merged = mergeDesktopSettingsSecrets(publicSettings, { ...stored, ...legacy });
+  const merged = mergeDesktopSettingsSecrets(publicSettings, {
+    ...stored,
+    ...legacy,
+  });
   try {
     for (const [account, value] of Object.entries(legacy)) {
       await writeSecureCredential(account, value);

@@ -1,15 +1,19 @@
 import type { RefObject } from "react";
+import { isImportedDocumentCopyPath } from "../../../lib/file-io/paths";
 import { useTranslation } from "react-i18next";
 import {
   activeLayerFilterExpression,
   canSaveLayerToLibrary,
   clearQuickFilterValues,
   copyableLayerStyleKind,
+  getLayerFeatureCount,
   hasActiveLayerFilter,
   hasActiveQuickFilter,
   isDuckDBQueryLayer,
   isStyleLibraryTargetLayer,
   resolveLayerCapabilities,
+  styleValue,
+  useAppCapability,
   useAppStore,
 } from "@geolibre/core";
 import type {
@@ -18,16 +22,13 @@ import type {
   GeoLibreLayer,
   LayerGroup,
 } from "@geolibre/core";
-import {
-  canEditLayerGeometry,
-  getLayerTimeBinding,
-  getTemporalLayerAdapter,
-  isArcGISWritableLayer,
-  isEmbeddableLocalVectorLayer,
-  isTileVectorLayer,
-  RASTER_SOURCE_KIND,
-  SKETCHES_SOURCE_KIND,
-} from "@geolibre/plugins";
+import { canEditLayerGeometry, SKETCHES_SOURCE_KIND } from "@geolibre/plugins/geo-editor-state";
+import { getLayerTimeBinding } from "@geolibre/plugins/time-slider-state";
+import { getTemporalLayerAdapter } from "@geolibre/plugins/temporal-layers";
+import { isArcGISWritableLayer } from "@geolibre/plugins/arcgis-layer";
+import { isEmbeddableLocalVectorLayer } from "@geolibre/plugins/vector-layer-sync";
+import { isTileVectorLayer } from "@geolibre/plugins/time-slider-tile-sample";
+import { RASTER_SOURCE_KIND } from "@geolibre/plugins/raster-symbology-texture";
 import { startFeatureSelection, type MapEngine } from "@geolibre/map";
 import {
   DropdownMenuCheckboxItem,
@@ -52,8 +53,10 @@ import {
   Folder,
   FolderMinus,
   FolderPlus,
+  Images,
   LassoSelect,
   Library,
+  LineChart,
   Locate,
   Lock,
   MousePointerClick,
@@ -75,12 +78,16 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { isSpaceborneLidarLayer } from "../../../lib/along-track-profile";
+import { openAlongTrackProfile } from "../../../lib/along-track-profile-store";
 import { canOpenLayerAttributeTable } from "../../../lib/attribute-table-source";
 import type { CollaborationApi } from "../../../hooks/useCollaboration";
 import {
+  activateLayerPreservingSelection,
   clearFeatureSelection,
   exportSelectionAsLayer,
   invertLayerSelection,
+  openLayerAttributeTable,
   zoomToSelection,
 } from "../../../lib/selection-actions";
 import {
@@ -92,14 +99,26 @@ import { getLayerWatchConfig, isLocalFileLayer } from "../../../lib/local-file-w
 import { canRestoreLibraryLayer } from "../../../lib/restore-library-layer";
 import { getSqlQueryLayerConfig, isSqlQueryLayer } from "../../../lib/sql-query-layer";
 import { requestSqlWorkspaceQuery } from "../../../lib/sql-workspace-prefill";
+import { canExportLidarLayer, type LidarExportFormat } from "../../../lib/lidar-export";
 import { canExportRasterLayer } from "../../../lib/raster-export";
 import { canExtractRasterSubset } from "../../../lib/raster-subset-export";
 import { layerSupportsPolylineExport } from "../../../lib/vector-export";
 import { isTauri } from "../../../lib/is-tauri";
-import { canWriteEditsToSource, isPostgisEditableLayer } from "./layer-panel-utils";
+import {
+  canWriteEditsToSource,
+  isMssqlEditableLayer,
+  isPostgisEditableLayer,
+} from "./layer-panel-utils";
 import type { LayerActions } from "./useLayerActions";
 import type { LayerRefresh } from "./useLayerRefresh";
 import type { TimeSliderBinding } from "./useTimeSliderBinding";
+
+/** The LiDAR layer Export submenu, in menu order. */
+const LIDAR_EXPORT_ITEMS = [
+  { format: "las", labelKey: "layers.exportLas" },
+  { format: "laz", labelKey: "layers.exportLaz" },
+  { format: "copc", labelKey: "layers.exportCopc" },
+] as const satisfies ReadonlyArray<{ format: LidarExportFormat; labelKey: string }>;
 
 /**
  * What every row's actions menu shares: the panel-wide state the menu items
@@ -204,6 +223,7 @@ export function LayerActionsMenuItems({
     handlePasteStyle,
     handleSaveToLibrary,
     handleExportLayer,
+    handleExportExtrusionModel,
     handleExportStyle,
     handleExportGeoLibreStyle,
     handleExportSldStyle,
@@ -213,18 +233,22 @@ export function LayerActionsMenuItems({
     handleBindTemporalLayer,
     handleUnbindTimeSlider,
     handleExportRasterLayer,
+    handleExportLidarLayer,
   } = actions;
   const addLayerGroup = useAppStore((s) => s.addLayerGroup);
   const moveLayersToGroup = useAppStore((s) => s.moveLayersToGroup);
-  const selectLayer = useAppStore((s) => s.selectLayer);
   const updateLayer = useAppStore((s) => s.updateLayer);
   const setIdentifyLayer = useAppStore((s) => s.setIdentifyLayer);
   const setSelectByExpressionOpen = useAppStore((s) => s.setSelectByExpressionOpen);
   const setSelectByLocationOpen = useAppStore((s) => s.setSelectByLocationOpen);
   const setStyleManagerOpen = useAppStore((s) => s.setStyleManagerOpen);
-  const setAttributeTableOpen = useAppStore((s) => s.setAttributeTableOpen);
   const setRasterAttributeTableOpen = useAppStore((s) => s.setRasterAttributeTableOpen);
   const setLoadEditorFeaturesOpen = useAppStore((s) => s.setLoadEditorFeaturesOpen);
+  const setPerFeatureExportOpen = useAppStore((s) => s.setPerFeatureExportOpen);
+  const deploymentAllowsExportData = useAppStore((s) =>
+    s.deploymentCapabilities.has("export:data"),
+  );
+  const exportDataCapability = useAppCapability("export:data");
   const setSqlWorkspaceOpen = useAppStore((s) => s.setSqlWorkspaceOpen);
   const setVectorToolOpen = useAppStore((s) => s.setVectorToolOpen);
   const canEditGeometry = canEditLayerGeometry(layer) && layerCaps.update;
@@ -253,10 +277,11 @@ export function LayerActionsMenuItems({
   const canMaterializeDuckDB =
     isDuckDBQueryLayer(layer) && typeof layer.metadata.query === "string";
   const canOpenAttributeTable = canOpenLayerAttributeTable(layer);
+  const canOpenAlongTrackProfile = layer.type === "geojson" && isSpaceborneLidarLayer(layer);
   // The interactive selection dialogs (#1314) resolve selection ids
   // against in-store features, like the highlight overlay does, and
   // inspecting which features match is a read of the layer's data.
-  const canSelectFeatures = layerCaps.query && (layer.geojson?.features?.length ?? 0) > 0;
+  const canSelectFeatures = layerCaps.query && getLayerFeatureCount(layer) > 0;
   // Selection actions act on the live selection, which always
   // belongs to the active layer.
   const holdsSelection =
@@ -269,6 +294,10 @@ export function LayerActionsMenuItems({
   // geojson-backed vector layers carry those features.
   const canExportLayer = layerCaps.export && layer.type === "geojson";
   const canExportPolyline = canExportLayer && layerSupportsPolylineExport(layer);
+  // A 3D model export needs the extrusion it meshes (discussion #2825). The
+  // polygons are checked on export, which scans every feature (a menu-time
+  // sample could miss late or GeometryCollection polygons).
+  const canExport3dModel = canExportLayer && styleValue(layer.style, "extrusionEnabled");
   // Importing a style (Mapbox GL or SLD) only writes the layer's
   // vector symbology, so it applies to any vector-styled layer (local
   // GeoJSON and vector tiles), not just the export-capable GeoJSON
@@ -317,6 +346,9 @@ export function LayerActionsMenuItems({
   // Raster/COG layers backed by a downloadable file (a retained
   // local-bytes blob URL or a source URL) export to GeoTIFF.
   const canExportRaster = layerCaps.export && canExportRasterLayer(layer);
+  // Point clouds backed by one LAS/LAZ/COPC file (a URL, a picked file, or a
+  // tool output) export to any of the three, converted in the browser.
+  const canExportLidar = layerCaps.export && canExportLidarLayer(layer);
   // COG/WMS/XYZ layers can also export a bounding-box subset (a clip)
   // via the in-browser geolibre-wasm extractors, drawn on the map.
   // Gated on the engine's own drawing capability: the panel needs a
@@ -325,7 +357,12 @@ export function LayerActionsMenuItems({
   // Rasters added through the floating Add Raster Layer panel are
   // styled there; offer a shortcut to reopen that panel since it is
   // dismissed (and its on-map icon removed) when closed.
-  const canEditRasterStyle = layer.metadata.sourceKind === RASTER_SOURCE_KIND;
+  // A STAC band combination or index has no raster control behind it, so there is no floating
+  // panel to reopen; its raster style lives in the Style panel, and the same entry opens that.
+  const isStacRendering = typeof layer.metadata.stacRendering === "string";
+  const canEditRasterStyle =
+    layer.metadata.sourceKind === RASTER_SOURCE_KIND ||
+    (isStacRendering && onOpenStylePanel !== undefined);
   const canRefresh = isRefreshableLayer(layer);
   // Iceberg layers refresh only on demand: scanning a table that
   // large on a timer is never what the user meant, so the interval
@@ -396,7 +433,7 @@ export function LayerActionsMenuItems({
       {onOpenStylePanel && (
         <DropdownMenuItem
           onSelect={() => {
-            selectLayer(layer.id);
+            activateLayerPreservingSelection(layer.id);
             onOpenStylePanel();
           }}
         >
@@ -519,7 +556,7 @@ export function LayerActionsMenuItems({
           disabled={geometryEditElsewhere || !layerEditable}
           onSelect={() => {
             if (!layerEditable) return;
-            selectLayer(layer.id);
+            activateLayerPreservingSelection(layer.id);
             if (identifyOwnsClicks) setIdentifyLayer(null);
             onToggleGeometryEdit(layer.id);
           }}
@@ -533,7 +570,7 @@ export function LayerActionsMenuItems({
           disabled={!layerEditable}
           onSelect={() => {
             if (!layerEditable) return;
-            selectLayer(layer.id);
+            activateLayerPreservingSelection(layer.id);
             setLoadEditorFeaturesOpen(true, layer.id);
           }}
         >
@@ -542,14 +579,15 @@ export function LayerActionsMenuItems({
         </DropdownMenuItem>
       )}
       {canOpenAttributeTable && (
-        <DropdownMenuItem
-          onSelect={() => {
-            selectLayer(layer.id);
-            setAttributeTableOpen(true);
-          }}
-        >
+        <DropdownMenuItem onSelect={() => openLayerAttributeTable(layer.id)}>
           <TableProperties className="me-2 h-3.5 w-3.5" />
           {t("layers.openAttributeTable")}
+        </DropdownMenuItem>
+      )}
+      {canOpenAlongTrackProfile && (
+        <DropdownMenuItem onSelect={() => openAlongTrackProfile(layer.id)}>
+          <LineChart className="me-2 h-3.5 w-3.5" />
+          {t("alongTrackProfile.menuItem")}
         </DropdownMenuItem>
       )}
       {canSelectFeatures && (
@@ -628,7 +666,7 @@ export function LayerActionsMenuItems({
             <DropdownMenuSeparator />
             <DropdownMenuItem
               onSelect={() => {
-                selectLayer(layer.id);
+                activateLayerPreservingSelection(layer.id);
                 setVectorToolOpen("buffer");
               }}
             >
@@ -825,6 +863,46 @@ export function LayerActionsMenuItems({
                 </DropdownMenuItem>
               </>
             )}
+            {canExport3dModel && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  onSelect={() => {
+                    void handleExportExtrusionModel(layer, "glb");
+                  }}
+                >
+                  {t("layers.export3dModel", { format: "glTF (.glb)" })}
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  onSelect={() => {
+                    void handleExportExtrusionModel(layer, "obj");
+                  }}
+                >
+                  {t("layers.export3dModel", { format: "OBJ" })}
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  onSelect={() => {
+                    void handleExportExtrusionModel(layer, "stl");
+                  }}
+                >
+                  {t("layers.export3dModel", { format: "STL" })}
+                </DropdownMenuItem>
+              </>
+            )}
+            {deploymentAllowsExportData && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  disabled={!exportDataCapability.granted}
+                  onSelect={() => {
+                    setPerFeatureExportOpen(true, layer.id);
+                  }}
+                >
+                  <Images className="me-2 h-3.5 w-3.5" />
+                  {t("layers.exportFeatureImages")}
+                </DropdownMenuItem>
+              </>
+            )}
           </DropdownMenuSubContent>
         </DropdownMenuSub>
       )}
@@ -840,6 +918,7 @@ export function LayerActionsMenuItems({
             {canExportLayer && (
               <>
                 <DropdownMenuItem
+                  title={t("layers.exportGeoLibreStyleHint")}
                   onSelect={() => {
                     void handleExportGeoLibreStyle(layer);
                   }}
@@ -901,7 +980,7 @@ export function LayerActionsMenuItems({
                 so select this one before opening it. */}
                 <DropdownMenuItem
                   onSelect={() => {
-                    selectLayer(layer.id);
+                    activateLayerPreservingSelection(layer.id);
                     setStyleManagerOpen(true);
                   }}
                 >
@@ -969,7 +1048,16 @@ export function LayerActionsMenuItems({
       )}
       {canWriteBack && (
         <DropdownMenuItem
-          disabled={geometryEditActive || !layerEditable}
+          disabled={
+            geometryEditActive ||
+            !layerEditable ||
+            (isMssqlEditableLayer(layer) && layer.mssqlWritebackPending === true)
+          }
+          title={
+            isMssqlEditableLayer(layer) && layer.mssqlWritebackPending === true
+              ? t("layers.saveEditsMssqlRefreshRequired")
+              : undefined
+          }
           onSelect={() => {
             void handleSaveEditsToSource(layer);
           }}
@@ -977,16 +1065,23 @@ export function LayerActionsMenuItems({
           <Save className="me-2 h-3.5 w-3.5" />
           {isArcGISWritableLayer(layer)
             ? t("layers.saveEditsToArcgis")
-            : isPostgisEditableLayer(layer)
-              ? t("layers.saveEditsToPostgis")
-              : t("layers.saveEditsToSource")}
+            : isMssqlEditableLayer(layer)
+              ? t("layers.saveEditsToMssql")
+              : isPostgisEditableLayer(layer)
+                ? t("layers.saveEditsToPostgis")
+                : t(
+                    isImportedDocumentCopyPath(layer.sourcePath)
+                      ? "layers.saveEditsToImportedCopy"
+                      : "layers.saveEditsToSource",
+                  )}
         </DropdownMenuItem>
       )}
       {canEditRasterStyle && (
         <DropdownMenuItem
           onSelect={() => {
-            selectLayer(layer.id);
-            onOpenRasterStylePanel();
+            activateLayerPreservingSelection(layer.id);
+            if (isStacRendering) onOpenStylePanel?.();
+            else onOpenRasterStylePanel();
           }}
         >
           <Palette className="me-2 h-3.5 w-3.5" />
@@ -996,7 +1091,7 @@ export function LayerActionsMenuItems({
       {canExportRaster && (
         <DropdownMenuItem
           onSelect={() => {
-            selectLayer(layer.id);
+            activateLayerPreservingSelection(layer.id);
             setRasterAttributeTableOpen(true);
           }}
         >
@@ -1023,13 +1118,33 @@ export function LayerActionsMenuItems({
             {canExtractSubset && (
               <DropdownMenuItem
                 onSelect={() => {
-                  selectLayer(layer.id);
+                  activateLayerPreservingSelection(layer.id);
                   onOpenRasterSubset(layer);
                 }}
               >
                 {t("layers.extractSubset")}
               </DropdownMenuItem>
             )}
+          </DropdownMenuSubContent>
+        </DropdownMenuSub>
+      )}
+      {canExportLidar && (
+        <DropdownMenuSub>
+          <DropdownMenuSubTrigger>
+            <Download className="h-3.5 w-3.5" />
+            {t("layers.export")}
+          </DropdownMenuSubTrigger>
+          <DropdownMenuSubContent>
+            {LIDAR_EXPORT_ITEMS.map(({ format, labelKey }) => (
+              <DropdownMenuItem
+                key={format}
+                onSelect={() => {
+                  void handleExportLidarLayer(layer, format);
+                }}
+              >
+                {t(labelKey)}
+              </DropdownMenuItem>
+            ))}
           </DropdownMenuSubContent>
         </DropdownMenuSub>
       )}

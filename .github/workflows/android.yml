@@ -28,10 +28,8 @@ concurrency:
 env:
   # Keep these in sync with docs/android.md and the local setup.
   #
-  # API 36 (Android 16), not 34: the Tauri v2.11 Android template generates
-  # `compileSdk = 36` / `targetSdk = 36`, so Gradle needs the matching platform
-  # installed. It is also the Google Play floor — from 2026-08-31 new apps and
-  # updates must target API 36 or the upload is rejected.
+  # Pin generated compileSdk/targetSdk to the platform installed here. Tauri
+  # template defaults can change independently of the build's SDK packages.
   ANDROID_PLATFORM: "platforms;android-36"
   ANDROID_BUILD_TOOLS: "build-tools;36.0.0"
   # NDK r27 LTS — Tauri v2's supported line. Bump deliberately.
@@ -61,6 +59,7 @@ jobs:
   build:
     name: Build Android APK (release)
     runs-on: ubuntu-22.04
+    timeout-minutes: 90
     # Elevated here (not workflow-level) so only this job can write release
     # assets; workflow_dispatch runs never attach but the grant is harmless.
     permissions:
@@ -110,7 +109,7 @@ jobs:
             x86_64-linux-android
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: apps/geolibre-desktop/src-tauri -> target
 
@@ -122,6 +121,10 @@ jobs:
         # Tauri CLI is resolved through the geolibre-desktop workspace.
         working-directory: apps/geolibre-desktop
         run: npx tauri android init
+
+      - name: Align generated Android SDK levels and disable DependencyInfoBlock
+        working-directory: apps/geolibre-desktop
+        run: node ../../scripts/pin-android-sdk.mjs
 
       - name: Verify generated package id
         # Fail fast, before the ~30 min build: assert the tauri.android.conf.json
@@ -155,6 +158,18 @@ jobs:
         working-directory: apps/geolibre-desktop
         run: cp -r src-tauri/icons/android/. src-tauri/gen/android/app/src/main/res/
 
+      - name: Apply GeoLibre MainActivity
+        # The generated MainActivity draws edge-to-edge without insetting the
+        # content, so the toolbar sits under the status bar on WebViews that
+        # report env(safe-area-inset-*) as 0 (GeoLibre#3044). Fail if the
+        # template moved the file rather than silently shipping the default.
+        working-directory: apps/geolibre-desktop
+        run: |
+          set -euo pipefail
+          target=src-tauri/gen/android/app/src/main/java/org/geolibre/app/MainActivity.kt
+          test -f "$target" || { echo "::error::$target not generated"; exit 1; }
+          cp src-tauri/android/MainActivity.kt "$target"
+
       - name: Build release APKs (per ABI)
         # Release (not --debug): the size-optimized + stripped Cargo profile keeps
         # each .so small. --split-per-abi emits one ~40 MB APK per architecture
@@ -164,6 +179,14 @@ jobs:
         run: npx tauri android build --apk --split-per-abi
         env:
           VITE_GEE_OAUTH_CLIENT_ID: ${{ secrets.VITE_GEE_OAUTH_CLIENT_ID }}
+
+      - name: Test native document imports, geolocation policy, and GNSS Bluetooth
+        working-directory: apps/geolibre-desktop/src-tauri/gen/android
+        run: >-
+          ./gradlew
+          :tauri-plugin-dialog:testDebugUnitTest --tests app.tauri.dialog.DocumentCopyBatchTest
+          :tauri-plugin-geolocation:testDebugUnitTest --tests app.tauri.geolocation.GeolocationProviderSelectionTest
+          :tauri-plugin-gnss-bluetooth:testDebugUnitTest
 
       - name: Verify built APK package id
         # Second assertion, on the shipped bytes rather than the build script.
@@ -542,6 +565,13 @@ jobs:
           # so a downstream always() step can never read signed=release on a
           # failure.
           echo "signed=$sign_mode" >> "$GITHUB_OUTPUT"
+
+      - name: Verify APKs are FOSS-clean (F-Droid)
+        # Assert that shipped APKs contain neither Google Play's encrypted
+        # DependencyInfoBlock (0x504b4453) nor proprietary Google Play Services,
+        # Firebase, or Play Core DEX classes, which break de-Googled devices
+        # and block F-Droid / IzzyOnDroid inclusion.
+        run: node scripts/verify-android-apk-foss.mjs "$RUNNER_TEMP"/apks/*.apk
 
       - name: Upload signed APKs
         uses: actions/upload-artifact@v7

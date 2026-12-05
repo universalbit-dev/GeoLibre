@@ -1,3 +1,7 @@
+import { COMPONENTS_PLUGIN_ID } from "../plugin-ids";
+export { COMPONENTS_PLUGIN_ID } from "../plugin-ids";
+import { builtInPluginProperties } from "../builtin-plugin-metadata";
+export { setTerrainMeasureBodyNames, setTerrainMeasureLabels } from "./terrain-measure";
 // The Components plugin (the maplibre-gl-components ControlGrid) and the public
 // surface of its standalone sub-controls.
 //
@@ -11,15 +15,15 @@
 import type { ControlGrid, ControlGridOptions, DefaultControlName } from "maplibre-gl-components";
 import type { GeoLibreAppAPI, GeoLibreMapControlPosition, GeoLibrePlugin } from "../types";
 import { INTERNAL_HELPER_LAYER_PATTERNS } from "./internal-layers";
-import { teardownBookmarkControl } from "./components/bookmark";
+import { isCesiumHost } from "./style-map";
 import {
   colorbarControl,
   colorbarPanelVisible,
   restoreColorbarPanel,
   teardownColorbarControl,
+  themeColorbarControlOutputs,
 } from "./components/colorbar";
 import { getComponentsConstructors } from "./components/constructors";
-import { teardownFlatGeobufControl } from "./components/flatgeobuf";
 import {
   type ComponentsProjectState,
   normalizeColorbarState,
@@ -27,148 +31,25 @@ import {
   normalizeHtmlState,
   normalizeLegendState,
 } from "./components/gui-state";
+import { imageProjectState, restoreImagePanels, teardownImageControl } from "./components/image";
 import {
   htmlControl,
   htmlPanelVisible,
   restoreHtmlPanel,
   teardownHtmlControl,
+  themeHtmlControlOutputs,
 } from "./components/html";
 import {
   legendControl,
   legendPanelVisible,
   restoreLegendPanel,
   teardownLegendControl,
+  themeLegendControlOutputs,
 } from "./components/legend";
-import { teardownLidarControl } from "./components/lidar";
-import { teardownMeasureControl } from "./components/measure";
-import { teardownMinimapControl } from "./components/minimap";
-import { teardownPMTilesControl } from "./components/pmtiles";
-import { teardownPrintControl } from "./components/print";
-import { teardownSearchControl } from "./components/search";
-import { teardownSpinGlobeControl } from "./components/spin-globe";
-import { teardownSplattingControl } from "./components/splatting";
-import { teardownStacSearchControl } from "./components/stac-search";
-import { teardownViewStateControl } from "./components/view-state";
-import { teardownZarrControl } from "./components/zarr";
+import { bindMeasureControlEllipsoid } from "./components/measure";
 
-export {
-  closeBookmarkPanel,
-  isBookmarkPanelVisible,
-  openBookmarkPanel,
-  setBookmarkLabels,
-  subscribeBookmarkPanel,
-} from "./components/bookmark";
-export {
-  clearMirrorCogLayers,
-  createSwipeCogMirrorControl,
-  getSwipeCogRasters,
-  getSwipeMaplibreRasters,
-  mirrorAddCogLayer,
-  mirrorRemoveCogLayer,
-  mirrorSetCogOpacity,
-  subscribeSwipeCogChanges,
-  type SwipeCogRasterSnapshot,
-  type SwipeMaplibreRasterSnapshot,
-} from "./components/cog";
-export {
-  closeColorbarPanel,
-  isColorbarPanelVisible,
-  openColorbarPanel,
-  subscribeColorbarPanel,
-} from "./components/colorbar";
-export {
-  __setComponentsModuleLoaderForTests,
-  type ComponentsModules,
-  getComponentsConstructors,
-} from "./components/constructors";
-export { openFlatGeobufAddVectorLayerPanel } from "./components/flatgeobuf";
-export { normalizeColorbarState } from "./components/gui-state";
-export {
-  closeHtmlPanel,
-  isHtmlPanelVisible,
-  openHtmlPanel,
-  subscribeHtmlPanel,
-} from "./components/html";
-export {
-  closeLegendPanel,
-  isLegendPanelVisible,
-  openLegendPanel,
-  openLegendPanelWithItems,
-  subscribeLegendPanel,
-} from "./components/legend";
-export {
-  addLidarLayerFromUrl,
-  LIDAR_SOURCE_KIND,
-  openLidarLayerPanel,
-  restoreLidarLayers,
-  withLidarAutoZoomSuppressed,
-} from "./components/lidar";
-export {
-  closeMeasurePanel,
-  isMeasurePanelVisible,
-  openMeasurePanel,
-  subscribeMeasurePanel,
-} from "./components/measure";
-export {
-  closeMinimapPanel,
-  isMinimapPanelVisible,
-  openMinimapPanel,
-  subscribeMinimapPanel,
-} from "./components/minimap";
-export {
-  __beginProgrammaticPMTilesAddForTests,
-  __getPMTilesControlForTests,
-  __mountPMTilesControlForTests,
-  __resetPMTilesControlForTests,
-  addPMTilesLayerFromUrl,
-  createPMTilesLayerAddHandler,
-  createPMTilesLayerRemoveHandler,
-  openPMTilesLayerPanel,
-  pmtilesArchivesFullyRemoved,
-  pmtilesLayerIdsToRemove,
-  pmtilesStoreLayers,
-  teardownPMTilesControl,
-} from "./components/pmtiles";
-export {
-  closePrintPanel,
-  isPrintPanelVisible,
-  openPrintPanel,
-  subscribePrintPanel,
-} from "./components/print";
-export {
-  closeSearchPlacesPanel,
-  isSearchPlacesPanelVisible,
-  openSearchPlacesPanel,
-  subscribeSearchPlacesPanel,
-} from "./components/search";
-export {
-  closeSpinGlobePanel,
-  isSpinGlobePanelVisible,
-  openSpinGlobePanel,
-  subscribeSpinGlobePanel,
-} from "./components/spin-globe";
-export { openSplattingLayerPanel, restoreSplattingLayers } from "./components/splatting";
-export { applyStacSearchLayerOrder, openStacSearchLayerPanel } from "./components/stac-search";
-export {
-  closeViewStatePanel,
-  isViewStatePanelVisible,
-  openViewStatePanel,
-  setViewStateLabels,
-  subscribeViewStatePanel,
-} from "./components/view-state";
-export {
-  addCloudNetcdfLayer,
-  addZarrRasterLayer,
-  type CloudNetcdfLayerOptions,
-  openZarrLayerPanel,
-  queryZarrLayer,
-  restoreArcgisZarrLayers,
-  setZarrLayerSelector,
-  setZarrLocalStoreProvider,
-  type ZarrRasterLayerOptions,
-  type ZarrReadableStore,
-  type ZarrTimeAttributesReader,
-} from "./components/zarr";
+export * from "../component-helpers";
+import { closeMaplibreComponentControls } from "../component-helpers";
 
 let componentsControlPosition: GeoLibreMapControlPosition = "top-right";
 
@@ -203,6 +84,26 @@ const COMPONENT_CONTROL_NAMES = [
   "usgsLidar",
 ] satisfies DefaultControlName[];
 
+/**
+ * The ControlGrid subset that runs on the Cesium globe through CesiumMapFacade,
+ * its shadow GeoJSON overlay, and `preserveDrawingBuffer: true`. Custom WebGL,
+ * deck.gl, swipe, geo-editor, terrain, and PMTiles controls are omitted because
+ * they require a MapLibre/Mapbox style renderer.
+ */
+export const CESIUM_COMPONENT_CONTROL_NAMES = [
+  "spinGlobe",
+  "fullscreen",
+  "north",
+  "search",
+  "viewState",
+  "measure",
+  "bookmark",
+  "print",
+  "colorbarGui",
+  "legendGui",
+  "htmlGui",
+] satisfies DefaultControlName[];
+
 const COMPONENTS_OPTIONS = {
   className: "geolibre-components-control",
   collapsed: false,
@@ -217,22 +118,70 @@ const COMPONENTS_OPTIONS = {
 } satisfies Omit<ControlGridOptions, "position" | "basemapStyleUrl">;
 
 let componentsControl: ControlGrid | null = null;
+let componentsCleanup: Array<() => void> = [];
 let pluginActive = false;
 let componentsControlRevision = 0;
 
-const createComponentsControl = async (app: GeoLibreAppAPI): Promise<ControlGrid | null> => {
-  const { ControlGrid: ControlGridClass } = await getComponentsConstructors();
+function runComponentsCleanup(): void {
+  for (const cleanup of componentsCleanup) cleanup();
+  componentsCleanup = [];
+}
+
+const createComponentsControl = async (
+  app: GeoLibreAppAPI,
+): Promise<{ control: ControlGrid; cleanups: Array<() => void> } | null> => {
+  const constructors = await getComponentsConstructors();
   if (!pluginActive) return null;
-  return new ControlGridClass(getComponentsOptions(app));
+  const control = new constructors.ControlGrid(getComponentsOptions(app));
+  const cleanups: Array<() => void> = [];
+  // Grid children are separate instances from the standalone panels. Attach
+  // the same styling classes when they mount so existing token overrides also
+  // cover floating/relocated panels without recreating them on a theme toggle.
+  const themedChildren = [
+    [constructors.AddVectorControl, "geolibre-flatgeobuf-control"],
+    [constructors.BookmarkControl, "geolibre-bookmark-control"],
+    [constructors.ColorbarGuiControl, "geolibre-colorbar-control"],
+    [constructors.HtmlGuiControl, "geolibre-html-control"],
+    [constructors.LegendGuiControl, "geolibre-legend-control"],
+    [constructors.MeasureControl, "geolibre-measure-control"],
+    [constructors.MinimapControl, "geolibre-minimap-control"],
+    [constructors.PMTilesLayerControl, "geolibre-pmtiles-control"],
+    [constructors.SearchControl, "geolibre-search-control"],
+    [constructors.StacSearchControl, "geolibre-stac-search-control"],
+    [constructors.ViewStateControl, "geolibre-view-state-control"],
+    [constructors.ZarrLayerControl, "geolibre-zarr-control"],
+  ] as const;
+  for (const child of control.getControls()) {
+    const themeClass = themedChildren.find(([Constructor]) => child instanceof Constructor)?.[1];
+    if (themeClass) {
+      const onAdd = child.onAdd;
+      child.onAdd = (map) => {
+        const element = onAdd.call(child, map);
+        element.classList.add(themeClass, "geolibre-grid-child");
+        return element;
+      };
+    }
+    if (child instanceof constructors.ColorbarGuiControl) themeColorbarControlOutputs(child);
+    if (child instanceof constructors.HtmlGuiControl) themeHtmlControlOutputs(child);
+    if (child instanceof constructors.LegendGuiControl) themeLegendControlOutputs(child);
+    if (child instanceof constructors.MeasureControl) {
+      cleanups.push(bindMeasureControlEllipsoid(child));
+    }
+  }
+  return { control, cleanups };
 };
 
 const createAndMountComponentsControl = (app: GeoLibreAppAPI): void => {
   const revision = ++componentsControlRevision;
-  void createComponentsControl(app).then((control) => {
-    if (!pluginActive || componentsControl || !control || revision !== componentsControlRevision) {
+  void createComponentsControl(app).then((result) => {
+    if (!result) return;
+    if (!pluginActive || componentsControl || revision !== componentsControlRevision) {
+      for (const cleanup of result.cleanups) cleanup();
       return;
     }
-    componentsControl = control;
+    runComponentsCleanup();
+    componentsCleanup = result.cleanups;
+    componentsControl = result.control;
     mountComponentsControl(app);
   });
 };
@@ -249,12 +198,10 @@ const mountComponentsControl = (app: GeoLibreAppAPI): boolean => {
 };
 
 /** Stable id of the Components plugin. */
-export const COMPONENTS_PLUGIN_ID = "maplibre-gl-components";
 
 export const maplibreComponentsPlugin: GeoLibrePlugin = {
-  id: COMPONENTS_PLUGIN_ID,
-  name: "Components",
-  version: "0.18.2",
+  ...builtInPluginProperties("maplibre-gl-components"),
+
   activate: (app: GeoLibreAppAPI) => {
     pluginActive = true;
     if (componentsControl) return mountComponentsControl(app);
@@ -263,22 +210,8 @@ export const maplibreComponentsPlugin: GeoLibrePlugin = {
   deactivate: (app: GeoLibreAppAPI) => {
     pluginActive = false;
     componentsControlRevision += 1;
-    teardownFlatGeobufControl(app);
-    teardownPMTilesControl(app);
-    teardownPrintControl(app);
-    teardownSearchControl(app);
-    teardownSpinGlobeControl(app);
-    teardownMeasureControl(app);
-    teardownBookmarkControl(app);
-    teardownMinimapControl(app);
-    teardownViewStateControl(app);
-    teardownStacSearchControl(app);
-    teardownZarrControl(app);
-    teardownColorbarControl(app);
-    teardownLegendControl(app);
-    teardownHtmlControl(app);
-    teardownLidarControl(app);
-    teardownSplattingControl(app);
+    runComponentsCleanup();
+    closeMaplibreComponentControls(app);
     if (!componentsControl) return;
     app.removeMapControl(componentsControl);
     componentsControl = null;
@@ -287,6 +220,7 @@ export const maplibreComponentsPlugin: GeoLibrePlugin = {
   setMapControlPosition: (app: GeoLibreAppAPI, position: GeoLibreMapControlPosition) => {
     componentsControlPosition = position;
     if (!componentsControl) return;
+    runComponentsCleanup();
     app.removeMapControl(componentsControl);
     componentsControl = null;
     createAndMountComponentsControl(app);
@@ -310,6 +244,8 @@ function componentsProjectStateSnapshot(): ComponentsProjectState | undefined {
   if (htmlPanelVisible && htmlControl) {
     state.html = normalizeHtmlState(htmlControl.getState());
   }
+  const images = imageProjectState();
+  if (images) state.images = images;
 
   return Object.keys(state).length > 0 ? state : undefined;
 }
@@ -333,30 +269,25 @@ function applyComponentsProjectState(app: GeoLibreAppAPI, state: unknown): void 
   } else {
     teardownHtmlControl(app);
   }
-}
 
-export function closeMaplibreComponentControls(app: GeoLibreAppAPI): void {
-  teardownFlatGeobufControl(app);
-  teardownPMTilesControl(app);
-  teardownPrintControl(app);
-  teardownSearchControl(app);
-  teardownSpinGlobeControl(app);
-  teardownMeasureControl(app);
-  teardownBookmarkControl(app);
-  teardownMinimapControl(app);
-  teardownViewStateControl(app);
-  teardownStacSearchControl(app);
-  teardownZarrControl(app);
-  teardownColorbarControl(app);
-  teardownLegendControl(app);
-  teardownHtmlControl(app);
-  teardownLidarControl(app);
-  teardownSplattingControl(app);
+  if (normalized?.images?.length) {
+    restoreImagePanels(app, normalized.images);
+  } else {
+    teardownImageControl(app);
+  }
 }
 
 function getComponentsOptions(app: GeoLibreAppAPI): ControlGridOptions {
+  const isCesium = isCesiumHost(app);
   return {
     ...COMPONENTS_OPTIONS,
+    ...(isCesium
+      ? {
+          defaultControls: CESIUM_COMPONENT_CONTROL_NAMES,
+          rows: 3,
+          columns: 4,
+        }
+      : {}),
     basemapStyleUrl: app.getActiveBasemap(),
     position: componentsControlPosition,
   };

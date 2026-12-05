@@ -1,12 +1,14 @@
 import {
   FEET_PER_METER,
+  KNOTS_PER_MPS,
+  compassPoint,
+} from "@geolibre/plugins/flight-simulator-physics";
+import {
   FLIGHT_MAX_SPEED_MAX,
   FLIGHT_MAX_SPEED_MIN,
   FLIGHT_MIN_AGL_MAX,
   FLIGHT_MIN_AGL_MIN,
-  KNOTS_PER_MPS,
   closeFlightSimulatorPanel,
-  compassPoint,
   getFlightHudSnapshot,
   getFlightSimulatorSnapshot,
   isFlightSimulatorPanelVisible,
@@ -14,7 +16,7 @@ import {
   subscribeFlightHud,
   subscribeFlightSimulatorPanel,
   toggleFlying,
-} from "@geolibre/plugins";
+} from "@geolibre/plugins/flight-simulator";
 import { useAppStore } from "@geolibre/core";
 import { Button, Select, Slider } from "@geolibre/ui";
 import { ChevronDown, ChevronUp, Pause, Plane, Play, TriangleAlert, X } from "lucide-react";
@@ -266,6 +268,7 @@ function FlightSimulatorCard() {
             {/* mapbox-gl has no roll axis at all, so the setting is kept (it
                 applies again on MapLibre or the globe) but says so here rather
                 than reading as a dead checkbox. */}
+            {/* eslint-disable-next-line local/no-renderer-kind-checks -- the note names Mapbox */}
             {renderer === "mapbox" && settings.bankCamera && (
               <p className="ps-5.5 text-[11px] leading-snug text-muted-foreground/80">
                 {t("toolbar.flightSim.bankCameraMapbox")}

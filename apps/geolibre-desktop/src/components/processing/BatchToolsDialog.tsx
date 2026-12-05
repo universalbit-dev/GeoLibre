@@ -1,6 +1,11 @@
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
-import { useAppStore, type GeoLibreLayer } from "@geolibre/core";
+import {
+  createLayerSliceSelector,
+  useAppStore,
+  useLayerSlices,
+  type GeoLibreLayer,
+} from "@geolibre/core";
 import { detectGeometryProfile, type MapEngine } from "@geolibre/map";
 import {
   VECTOR_TOOLS,
@@ -11,6 +16,7 @@ import {
   type RunnerHost,
 } from "@geolibre/processing";
 import { createDuckDbCapability } from "../../lib/duckdb-processing";
+import { uniqueLayerName } from "../../lib/unique-layer-name";
 import {
   Button,
   Dialog,
@@ -29,7 +35,8 @@ import {
   translateToolName,
 } from "../../lib/processing-tool-i18n";
 import { ParameterField } from "./ParameterField";
-import { Loader2, Play } from "lucide-react";
+import { Loader2, Play, Square } from "lucide-react";
+import { rejectOnAbort } from "../../lib/abortable";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 
 interface BatchToolsDialogProps {
@@ -83,10 +90,29 @@ function ToolOptions({ t }: { t: TFunction }): ReactElement {
   );
 }
 
+/** The fields of a GeoJSON layer the batch panel lists and samples. */
+type BatchSourceLayer = Pick<GeoLibreLayer, "id" | "name"> & {
+  geojson: NonNullable<GeoLibreLayer["geojson"]>;
+};
+
+/**
+ * GeoJSON layers with features in memory, as the `{ id, name, geojson }` the
+ * input list, layer pickers and field sampling read, so restyling a layer
+ * does not re-render the panel.
+ */
+const selectBatchSourceLayers = () =>
+  createLayerSliceSelector((layer): BatchSourceLayer | null =>
+    layer.type === "geojson" && layer.geojson
+      ? { id: layer.id, name: layer.name, geojson: layer.geojson }
+      : null,
+  );
+
 /** GeoJSON layers usable as inputs, optionally filtered by geometry family. */
-function geojsonLayers(layers: GeoLibreLayer[], filter?: GeometryFamily[]): GeoLibreLayer[] {
+function geojsonLayers(
+  layers: readonly BatchSourceLayer[],
+  filter?: GeometryFamily[],
+): BatchSourceLayer[] {
   return layers.filter((layer) => {
-    if (layer.type !== "geojson" || !layer.geojson) return false;
     if (!filter?.length) return true;
     const profile = detectGeometryProfile(layer.geojson);
     return filter.some(
@@ -117,12 +143,14 @@ function isParamVisible(param: AlgorithmParameter, params: Record<string, unknow
 }
 
 /** Attribute field names per GeoJSON layer, sampled for schemaless data. */
-function useFieldsByLayer(layers: GeoLibreLayer[], enabled: boolean): Map<string, string[]> {
+function useFieldsByLayer(
+  layers: readonly BatchSourceLayer[],
+  enabled: boolean,
+): Map<string, string[]> {
   return useMemo(() => {
     const map = new Map<string, string[]>();
     if (!enabled) return map;
     for (const layer of layers) {
-      if (layer.type !== "geojson" || !layer.geojson) continue;
       const keys = new Set<string>();
       for (const feature of layer.geojson.features.slice(0, FIELD_SCAN_SAMPLE)) {
         for (const key of Object.keys(feature.properties ?? {})) keys.add(key);
@@ -196,7 +224,7 @@ function LogView({ log }: { log: string[] }): ReactElement {
 /** Batch mode: one tool over many input layers with shared parameters. */
 function BatchPanel({ mapControllerRef }: BatchToolsDialogProps): ReactElement {
   const { t } = useTranslation();
-  const layers = useAppStore((s) => s.layers);
+  const layers = useLayerSlices(useMemo(selectBatchSourceLayers, []));
   const addGeoJsonLayer = useAppStore((s) => s.addGeoJsonLayer);
   const duckdb = useMemo(() => createDuckDbCapability(), []);
 
@@ -209,6 +237,10 @@ function BatchPanel({ mapControllerRef }: BatchToolsDialogProps): ReactElement {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [log, setLog] = useState<string[]>([]);
   const [running, setRunning] = useState(false);
+  // Cancels the in-flight batch: the Cancel button, closing the dialog, or
+  // starting another batch. A worker-run tool is stopped (its worker is
+  // terminated); the remaining inputs are skipped.
+  const abortRef = useRef<AbortController | null>(null);
 
   const appendLog = useCallback((message: string) => setLog((prev) => [...prev, message]), []);
 
@@ -300,26 +332,41 @@ function BatchPanel({ mapControllerRef }: BatchToolsDialogProps): ReactElement {
       }
     }
 
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const { signal } = controller;
     setRunning(true);
+    // The run reads every layer as it is when it starts.
+    const runLayers = useAppStore.getState().layers;
     const host: RunnerHost = {
-      layers,
-      log: appendLog,
+      layers: runLayers,
+      // A cancelled run's late log lines (an inline tool still finishing) are
+      // dropped rather than mixed into the next run's log.
+      log: (message) => {
+        if (!signal.aborted) appendLog(message);
+      },
       duckdb,
       viewportBounds: viewportBoundsReader(mapControllerRef),
+      signal,
     };
+    let produced = 0;
     try {
-      let produced = 0;
       for (const id of selectedIds) {
-        const layer = layers.find((l) => l.id === id);
+        const layer = runLayers.find((l) => l.id === id);
         if (!layer) continue;
         appendLog(`Running "${tool.name}" on ${layer.name}...`);
-        const output = await runAlgorithmCapture(
-          tool,
-          { ...params, [PRIMARY_INPUT_PARAM]: id },
-          host,
-        );
+        // Race the abort so a cancel settles at once even for a tool that
+        // cannot be interrupted; its output is then never added.
+        const output = await Promise.race([
+          runAlgorithmCapture(tool, { ...params, [PRIMARY_INPUT_PARAM]: id }, host),
+          rejectOnAbort(signal),
+        ]);
         if (output && output.features.length) {
-          addGeoJsonLayer(`${tool.name}: ${layer.name}`, output);
+          addGeoJsonLayer(
+            uniqueLayerName(`${tool.name}: ${layer.name}`, useAppStore.getState().layers),
+            output,
+          );
           produced++;
         } else {
           appendLog(`No features produced for ${layer.name}`);
@@ -327,21 +374,41 @@ function BatchPanel({ mapControllerRef }: BatchToolsDialogProps): ReactElement {
       }
       appendLog(`Batch complete: ${produced}/${selectedIds.length} layer(s) produced output`);
     } catch (error) {
+      // Cancelled: layers from inputs that already finished stay (each is a
+      // complete result); the one in flight is dropped. A newer run that
+      // replaced this one reports for itself.
+      if (signal.aborted) {
+        if (abortRef.current === null) {
+          appendLog(t("processing.batchTools.cancelled", { produced, total: selectedIds.length }));
+        }
+        return;
+      }
       appendLog(`Error: ${(error as Error).message}`);
     } finally {
-      setRunning(false);
+      if (abortRef.current === controller) abortRef.current = null;
+      if (abortRef.current === null) setRunning(false);
     }
   }, [
     selectedIds,
     sharedParams,
     params,
-    layers,
     appendLog,
     duckdb,
     mapControllerRef,
     tool,
     addGeoJsonLayer,
+    t,
   ]);
+
+  const handleCancel = useCallback(() => {
+    const controller = abortRef.current;
+    abortRef.current = null;
+    controller?.abort();
+  }, []);
+
+  // Closing the dialog unmounts this panel: stop the run with it, so a batch
+  // does not keep adding layers behind a closed dialog.
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   return (
     <div className="flex flex-col gap-3">
@@ -422,11 +489,17 @@ function BatchPanel({ mapControllerRef }: BatchToolsDialogProps): ReactElement {
         </div>
       </div>
 
-      <div>
+      <div className="flex gap-2">
         <Button onClick={handleRun} disabled={running} className="gap-2">
           {running ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
           {t("processing.batchTools.runBatch")}
         </Button>
+        {running ? (
+          <Button variant="outline" onClick={handleCancel} className="gap-2">
+            <Square className="h-4 w-4" />
+            {t("processing.batchTools.cancel")}
+          </Button>
+        ) : null}
       </div>
 
       <LogView log={log} />

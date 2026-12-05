@@ -1,5 +1,5 @@
 import { useAppStore, useLayersWhen } from "@geolibre/core";
-import type { MapEngine } from "@geolibre/map";
+import { rendererCapabilities, type MapEngine } from "@geolibre/map";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@geolibre/ui";
 import { Database } from "lucide-react";
 import { useCallback, useMemo, useState, type RefObject } from "react";
@@ -11,10 +11,12 @@ import { CadSource } from "./add-data/sources/CadSource";
 import { CesiumIonSource } from "./add-data/sources/CesiumIonSource";
 import { CzmlSource } from "./add-data/sources/CzmlSource";
 import { KmlSource } from "./add-data/sources/KmlSource";
+import { IndoorGmlSource } from "./add-data/sources/IndoorGmlSource";
 import { LandXmlSource } from "./add-data/sources/LandXmlSource";
 import { DeckVizSource } from "./add-data/sources/DeckVizSource";
 import { DelimitedTextSource } from "./add-data/sources/DelimitedTextSource";
 import { GdbSource } from "./add-data/sources/GdbSource";
+import { GeoBoundariesSource } from "./add-data/sources/GeoBoundariesSource";
 import { GeoRssSource } from "./add-data/sources/GeoRssSource";
 import { GpxSource } from "./add-data/sources/GpxSource";
 import { IcebergSource } from "./add-data/sources/IcebergSource";
@@ -23,11 +25,14 @@ import { ZarrSource } from "./add-data/sources/ZarrSource";
 import { PmtilesSource } from "./add-data/sources/PmtilesSource";
 import { MbtilesSource } from "./add-data/sources/MbtilesSource";
 import { OgcFeaturesSource } from "./add-data/sources/OgcFeaturesSource";
+import { OgcCoveragesSource } from "./add-data/sources/OgcCoveragesSource";
 import { OgcVectorTilesSource } from "./add-data/sources/OgcVectorTilesSource";
 import { PhotosSource } from "./add-data/sources/PhotosSource";
 import { PolylineSource } from "./add-data/sources/PolylineSource";
 import { PostgresSource } from "./add-data/sources/PostgresSource";
+import { MssqlSource } from "./add-data/sources/MssqlSource";
 import { VideoSource } from "./add-data/sources/VideoSource";
+import { GeoPdfSource } from "./add-data/sources/GeoPdfSource";
 import { WfsSource } from "./add-data/sources/WfsSource";
 import { WcsSource } from "./add-data/sources/WcsSource";
 import { WmsSource } from "./add-data/sources/WmsSource";
@@ -36,6 +41,7 @@ import { WmtsSource } from "./add-data/sources/WmtsSource";
 import { XyzSource } from "./add-data/sources/XyzSource";
 import type { AddDataKind } from "./add-data/types";
 import type { OpenAddDataPostgres } from "./add-data/open-add-data";
+import type { OpenAddDataMssql } from "./add-data/open-add-data";
 import { useMartinConnection } from "./add-data/useMartinConnection";
 
 export type { AddDataKind } from "./add-data/types";
@@ -55,6 +61,8 @@ interface AddDataDialogProps {
    * clicked PostGIS table.
    */
   initialPostgres?: OpenAddDataPostgres;
+  /** Saved SQL Server connection and table to pre-select when opening from Browser. */
+  initialMssql?: OpenAddDataMssql;
   /** Service URL supplied by a browser-extension deep link. */
   initialUrl?: string;
   /**
@@ -81,6 +89,7 @@ function renderSource(
   kind: AddDataKind,
   initialDeckVizKind: string | undefined,
   initialPostgres: OpenAddDataPostgres | undefined,
+  initialMssql: OpenAddDataMssql | undefined,
   initialUrl: string | undefined,
   initialLayer: string | undefined,
   initialStyleUrl: string | undefined,
@@ -107,6 +116,8 @@ function renderSource(
       return <WmtsSource initialUrl={initialUrl} />;
     case "ogc-features":
       return <OgcFeaturesSource initialUrl={initialUrl} />;
+    case "ogc-coverages":
+      return <OgcCoveragesSource initialUrl={initialUrl} />;
     case "ogc-vector-tiles":
       return (
         <OgcVectorTilesSource
@@ -117,10 +128,16 @@ function renderSource(
       );
     case "gpx":
       return <GpxSource />;
+    case "geopdf":
+      return <GeoPdfSource />;
     case "landxml":
       return <LandXmlSource />;
+    case "indoorgml":
+      return <IndoorGmlSource />;
     case "georss":
       return <GeoRssSource />;
+    case "geoboundaries":
+      return <GeoBoundariesSource />;
     case "delimited-text":
       return <DelimitedTextSource />;
     case "cad":
@@ -132,7 +149,7 @@ function renderSource(
     case "raster":
       return <RasterSource />;
     case "zarr":
-      return <ZarrSource />;
+      return <ZarrSource initialUrl={initialUrl} />;
     case "pmtiles":
       return <PmtilesSource initialUrl={initialUrl} />;
     case "mbtiles":
@@ -143,6 +160,8 @@ function renderSource(
       return <ArcGISSource initialUrl={initialUrl} />;
     case "postgres":
       return <PostgresSource initialPostgres={initialPostgres} />;
+    case "mssql":
+      return <MssqlSource initialMssql={initialMssql} />;
     case "iceberg":
       return <IcebergSource />;
     case "video":
@@ -165,6 +184,7 @@ export function AddDataDialog({
   onOpenChange,
   initialDeckVizKind,
   initialPostgres,
+  initialMssql,
   initialUrl,
   initialLayer,
   initialStyleUrl,
@@ -180,7 +200,7 @@ export function AddDataDialog({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const martin = useMartinConnection();
 
-  const nativeGlobe = useAppStore((s) => s.primaryRenderer === "cesium");
+  const nativeGlobe = useAppStore((s) => rendererCapabilities(s.primaryRenderer).nativeDataSources);
 
   const title =
     kind === "raster"
@@ -246,6 +266,7 @@ export function AddDataDialog({
               kind,
               initialDeckVizKind,
               initialPostgres,
+              initialMssql,
               initialUrl,
               initialLayer,
               initialStyleUrl,

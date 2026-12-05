@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { TFunction } from "i18next";
+import type { AlgorithmParameter } from "@geolibre/processing";
 import {
   modelProviderCatalog,
   translateModelToolGroup,
@@ -15,7 +16,7 @@ import {
 
 function fakeT(catalog: Record<string, string> = {}): TFunction {
   const translate = ((key: string, options?: { defaultValue?: string }) =>
-    catalog[key] ?? options?.defaultValue ?? key) as TFunction;
+    catalog[key] ?? options?.defaultValue ?? key) as unknown as TFunction;
   return translate;
 }
 
@@ -24,6 +25,8 @@ describe("toolGroupKey", () => {
     assert.equal(toolGroupKey("Geometry"), "geometry");
     assert.equal(toolGroupKey("Raster to Vector"), "rasterToVector");
     assert.equal(toolGroupKey("Data quality"), "dataQuality");
+    // A leading token is lower-cased whole, so "3D Terrain" keys as 3dTerrain.
+    assert.equal(toolGroupKey("3D Terrain"), "3dTerrain");
   });
 
   it("drops punctuation that JSON nesting cannot carry", () => {
@@ -142,7 +145,7 @@ describe("translateParameter", () => {
   });
 
   it("leaves a parameter without a description or options alone", () => {
-    const plain = { id: "distance", label: "Distance", type: "number" as const };
+    const plain: AlgorithmParameter = { id: "distance", label: "Distance", type: "number" };
     const translated = translateParameter(fakeT(), "vector", "buffer", plain);
     assert.equal(translated.description, undefined);
     assert.equal(translated.options, undefined);

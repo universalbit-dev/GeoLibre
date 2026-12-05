@@ -9,10 +9,7 @@ import {
   ROUTE_FOLLOW_ZOOM_MIN,
   ROUTE_MARKER_STYLES,
   RouteVideoUnsupportedError,
-  type RouteMarkerStyle,
   closeRouteAnimationPanel,
-  flattenToLine,
-  flattenToRoute,
   getRouteAnimationDurationSeconds,
   getRouteAnimationSnapshot,
   isRouteAnimationPanelVisible,
@@ -27,7 +24,10 @@ import {
   subscribeRouteAnimationPanel,
   toggleRouteAnimationPlaying,
   videoExtensionForMime,
-} from "@geolibre/plugins";
+} from "@geolibre/plugins/maplibre-route-animation";
+import { LocalizedError } from "@geolibre/plugins/runtime";
+import { type RouteMarkerStyle } from "@geolibre/plugins";
+import { flattenToLine, flattenToRoute } from "@geolibre/plugins/route-animation-geometry";
 import { Button, Select, Slider } from "@geolibre/ui";
 import {
   ChevronDown,
@@ -343,7 +343,10 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
       setVideoError(
         err instanceof RouteVideoUnsupportedError
           ? t("toolbar.routeAnimation.videoUnsupported")
-          : t("toolbar.routeAnimation.videoError"),
+          : err instanceof LocalizedError
+            ? // An actionable failure (no line layer, encoder timeout), already translated.
+              err.message
+            : t("toolbar.routeAnimation.videoError"),
       );
       setRecordStatus("idle");
     } finally {

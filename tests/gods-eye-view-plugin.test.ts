@@ -112,6 +112,7 @@ function makeGlobe(startingMultiplier = 0) {
     },
   };
   let handles = 0;
+  const credentialValues = new Map<string, string>();
   // The panel is plain DOM, so it renders only when the host calls `render`.
   const { document } = parseHTML('<html><body><div id="panel"></div></body></html>');
   const panel = document.getElementById("panel") as unknown as HTMLElement;
@@ -153,6 +154,15 @@ function makeGlobe(startingMultiplier = 0) {
     },
     openRightPanel: () => {},
     onLocaleChange: () => () => {},
+    credentials: {
+      get: (name: string) => credentialValues.get(name) ?? "",
+      set: (name: string, value: string) => {
+        if (value) credentialValues.set(name, value);
+        else credentialValues.delete(name);
+        return true;
+      },
+      location: () => "browser" as const,
+    },
   } as unknown as GeoLibreAppAPI;
   return {
     app,
@@ -160,6 +170,7 @@ function makeGlobe(startingMultiplier = 0) {
     panel,
     points,
     handleCount: () => handles,
+    credentialValues,
     setViewBounds: (bounds: [number, number, number, number]) => {
       viewBounds = bounds;
     },
@@ -699,12 +710,16 @@ describe("God's Eye View feed refresh", () => {
         '[data-feed-id="satellites"] input[type=checkbox]',
       ) as HTMLInputElement;
       checkbox.checked = false;
-      checkbox.dispatchEvent(new (globe.panel.ownerDocument.defaultView as Window).Event("change"));
+      checkbox.dispatchEvent(
+        new (globe.panel.ownerDocument.defaultView as Window & typeof globalThis).Event("change"),
+      );
       const back = globe.panel.querySelector(
         '[data-feed-id="satellites"] input[type=checkbox]',
       ) as HTMLInputElement;
       back.checked = true;
-      back.dispatchEvent(new (globe.panel.ownerDocument.defaultView as Window).Event("change"));
+      back.dispatchEvent(
+        new (globe.panel.ownerDocument.defaultView as Window & typeof globalThis).Event("change"),
+      );
       for (let i = 0; i < 8; i++) await flush();
       const clock = globe.viewer.clock;
       assert.ok((clock.currentTime as number) <= (clock.stopTime as number));
@@ -838,7 +853,7 @@ describe("God's Eye View feed refresh", () => {
   it("restores the current viewport when an intervening request is still in flight", async () => {
     const originalFetch = globalThis.fetch;
     let overpassCalls = 0;
-    let resolveSecond: ((response: Response) => void) | null = null;
+    let resolveSecond = null as ((response: Response) => void) | null;
     globalThis.fetch = (async (input: string | URL | Request) => {
       if (!String(input).includes("tiles.geolibre.app/overpass")) {
         return new Response(JSON.stringify({ elements: [] }), { status: 200 });
@@ -923,7 +938,7 @@ describe("God's Eye View clock speed", () => {
       );
 
       // The panel's select re-times the live globe without reloading a feed.
-      const select = globe.panel.querySelector("select") as HTMLSelectElement;
+      const select = globe.panel.querySelector("#gods-eye-view-speed") as HTMLSelectElement;
       assert.deepEqual(
         [...select.options].map((option) => option.value),
         ["1", "10", "60", "600"],
@@ -936,12 +951,20 @@ describe("God's Eye View clock speed", () => {
       const sixty = [...select.options].find((option) => option.value === "60");
       assert.ok(sixty);
       sixty.selected = true;
-      select.dispatchEvent(new (globe.panel.ownerDocument.defaultView as Window).Event("change"));
+      select.dispatchEvent(
+        new (globe.panel.ownerDocument.defaultView as Window & typeof globalThis).Event("change"),
+      );
       // The panel re-renders on a setting change; the fresh select shows it.
-      assert.equal((globe.panel.querySelector("select") as HTMLSelectElement).value, "60");
+      assert.equal(
+        (globe.panel.querySelector("#gods-eye-view-speed") as HTMLSelectElement).value,
+        "60",
+      );
       assert.equal(globe.viewer.clock.multiplier, 60);
       assert.equal(net.calls(), afterActivate, "changing speed refetches nothing");
-      assert.equal(godsEyeViewPlugin.getProjectState?.().speed, 60);
+      assert.equal(
+        (godsEyeViewPlugin.getProjectState?.() as { speed?: unknown } | undefined)?.speed,
+        60,
+      );
 
       // A project carrying a speed re-times a globe that is already running;
       // a hand-edited one carrying nonsense falls back to real time.
@@ -957,6 +980,401 @@ describe("God's Eye View clock speed", () => {
       godsEyeViewPlugin.deactivate?.(globe.app);
       godsEyeViewPlugin.applyProjectState?.(globe.app, {});
       net.restore();
+    }
+  });
+});
+
+describe("God's Eye View feed options", () => {
+  /** Pick a choice the way a user does; linkedom's `select.value` is read-only. */
+  function choose(panel: HTMLElement, id: string, value: string): void {
+    const select = panel.querySelector(`#${id}`) as HTMLSelectElement;
+    // Clear first: in linkedom, deselecting any option deselects them all.
+    for (const option of select.options) if (option.selected) option.selected = false;
+    const choice = [...select.options].find((option) => option.value === value);
+    assert.ok(choice, value);
+    choice.selected = true;
+    select.dispatchEvent(
+      new (panel.ownerDocument.defaultView as Window & typeof globalThis).Event("change"),
+    );
+  }
+
+  const radioIds = () =>
+    useAppStore
+      .getState()
+      .layers.find((layer) => layer.metadata?.[GODS_EYE_VIEW_RADIO_FLAG] === true)
+      ?.geojson?.features.map((feature) => feature.id);
+
+  it("filters radio by category, persisting only a non-default choice", async () => {
+    const originalFetch = globalThis.fetch;
+    let radioCalls = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      if (!String(input).includes("radio-browser.info")) throw new Error("offline");
+      radioCalls += 1;
+      return new Response(
+        JSON.stringify([
+          { stationuuid: "news", name: "News", tags: "news", geo_long: 1, geo_lat: 2 },
+          { stationuuid: "jazz", name: "Jazz", tags: "jazz", geo_long: 3, geo_lat: 4 },
+        ]),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+    const originalWarn = console.warn;
+    console.warn = () => {};
+    const globe = makeGlobe();
+    try {
+      useAppStore.setState({ layers: [] });
+      // A hand-edited project: only an offered, non-default choice of a real
+      // option survives normalization.
+      godsEyeViewPlugin.applyProjectState?.(globe.app, {
+        earthquakes: false,
+        satellites: false,
+        radio: true,
+        options: {
+          radio: { category: "news", volume: "11" },
+          cctv: { previews: "sometimes" },
+          nowhere: { category: "news" },
+        },
+      });
+      assert.deepEqual((godsEyeViewPlugin.getProjectState?.() as { options?: unknown }).options, {
+        radio: { category: "news" },
+      });
+
+      godsEyeViewPlugin.activate?.(globe.app);
+      for (let i = 0; i < 6; i++) await flush();
+      assert.deepEqual(radioIds(), ["radio-news"]);
+      assert.equal(
+        (globe.panel.querySelector("#gods-eye-view-option-radio-category") as HTMLSelectElement)
+          .value,
+        "news",
+      );
+
+      // A new category refilters the stations already fetched.
+      choose(globe.panel, "gods-eye-view-option-radio-category", "music");
+      for (let i = 0; i < 6; i++) await flush();
+      assert.deepEqual(radioIds(), ["radio-jazz"]);
+      assert.equal(radioCalls, 1, "a category change does not re-read the directory");
+
+      // Back to the default: the project blob loses its options entirely.
+      choose(globe.panel, "gods-eye-view-option-radio-category", "all");
+      for (let i = 0; i < 6; i++) await flush();
+      assert.deepEqual(radioIds(), ["radio-news", "radio-jazz"]);
+      assert.equal(
+        "options" in ((godsEyeViewPlugin.getProjectState?.() ?? {}) as Record<string, unknown>),
+        false,
+      );
+
+      // A project load inside the refresh interval still applies its own
+      // category, rather than keeping rows fetched under another one.
+      godsEyeViewPlugin.applyProjectState?.(globe.app, {
+        earthquakes: false,
+        satellites: false,
+        radio: true,
+        options: { radio: { category: "news" } },
+      });
+      for (let i = 0; i < 6; i++) await flush();
+      assert.deepEqual(radioIds(), ["radio-news"]);
+    } finally {
+      godsEyeViewPlugin.deactivate?.(globe.app);
+      godsEyeViewPlugin.applyProjectState?.(globe.app, {});
+      useAppStore.setState({ layers: [] });
+      globalThis.fetch = originalFetch;
+      console.warn = originalWarn;
+    }
+  });
+
+  it("offers each feed's options under its own row", () => {
+    const net = stubFetch();
+    const globe = makeGlobe();
+    try {
+      godsEyeViewPlugin.activate?.(globe.app);
+      const options = (feed: string) =>
+        [
+          ...globe.panel.querySelectorAll<HTMLElement>(
+            `[data-feed-id="${feed}"] [data-feed-option] option`,
+          ),
+        ].map((option) => (option as HTMLOptionElement).value);
+      assert.deepEqual(options("cctv"), ["auto", "always", "off"]);
+      assert.deepEqual(options("radio"), [
+        "all",
+        "news",
+        "talk",
+        "weather",
+        "public-safety",
+        "aviation-marine",
+        "traffic-transit",
+        "music",
+        "other",
+      ]);
+      assert.deepEqual(options("flights"), ["off", "proximity", "all"]);
+      assert.deepEqual(options("militaryFlights"), ["off", "proximity", "all"]);
+      assert.deepEqual(options("earthquakes"), []);
+    } finally {
+      godsEyeViewPlugin.deactivate?.(globe.app);
+      net.restore();
+    }
+  });
+
+  it("switches flight 3D model modes with caching, proximity pan updates, and state persistence", async () => {
+    const originalFetch = globalThis.fetch;
+    let openSkyCalls = 0;
+    let militaryCalls = 0;
+    const nowSec = Date.now() / 1000;
+    // 45 commercial flights along lon 0..44 (exceeds AIRCRAFT_MODEL_PROXIMITY_LIMIT = 40).
+    const openSkyStates = Array.from({ length: 45 }, (_, index) => [
+      (0x500000 + index).toString(16),
+      `FLT${index}`,
+      "US",
+      null,
+      nowSec,
+      index,
+      0,
+      10_000,
+      false,
+      200,
+      90,
+      0,
+      null,
+      10_000,
+    ]);
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("opensky/states")) {
+        openSkyCalls += 1;
+        return new Response(JSON.stringify({ time: nowSec, states: openSkyStates }), {
+          status: 200,
+        });
+      }
+      if (url.includes("adsb-lol/military")) {
+        militaryCalls += 1;
+        return new Response(
+          JSON.stringify({
+            now: Date.now(),
+            ac: [
+              {
+                hex: "ae5555",
+                flight: "MIL5",
+                lon: 0,
+                lat: 0,
+                alt_baro: 20_000,
+                gs: 300,
+                track: 180,
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("adsbdb/aircraft")) {
+        return new Response(JSON.stringify({ response: { aircraft: null } }), { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+    const originalWarn = console.warn;
+    console.warn = () => {};
+    const globe = makeGlobe();
+    try {
+      useAppStore.setState({ layers: [] });
+      globe.setViewBounds([-1, -1, 1, 1]);
+      // Hand-edited project: invalid models choice normalizes to default (omitted), valid persists.
+      godsEyeViewPlugin.applyProjectState?.(globe.app, {
+        earthquakes: false,
+        satellites: false,
+        flights: true,
+        militaryFlights: true,
+        options: {
+          flights: { models: "invalid" },
+          militaryFlights: { models: "all" },
+        },
+      });
+      assert.deepEqual((godsEyeViewPlugin.getProjectState?.() as { options?: unknown }).options, {
+        militaryFlights: { models: "all" },
+      });
+
+      godsEyeViewPlugin.activate?.(globe.app);
+      for (let i = 0; i < 8; i++) await flush();
+
+      const czmlPackets = (flag: string) => {
+        const layer = useAppStore.getState().layers.find((l) => l.metadata?.[flag] === true);
+        return (layer?.source?.czmlData as Array<Record<string, unknown>> | undefined) ?? [];
+      };
+
+      // Flights default to "off" (points only); militaryFlights restored as "all" (3D models).
+      assert.equal(openSkyCalls, 1);
+      assert.equal(militaryCalls, 1);
+      assert.equal(
+        czmlPackets(GODS_EYE_VIEW_FLIGHTS_FLAG)
+          .slice(1)
+          .filter((packet) => "model" in packet).length,
+        0,
+      );
+      assert.equal(
+        czmlPackets(GODS_EYE_VIEW_MILITARY_FLIGHTS_FLAG)
+          .slice(1)
+          .filter((packet) => "model" in packet).length,
+        1,
+      );
+
+      // Panning while flights models === "off" does not re-refresh flights.
+      globe.setViewBounds([43, -1, 45, 1]);
+      globe.fireMoveEnd();
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      assert.equal(openSkyCalls, 1);
+
+      // Switch flights to "proximity" around lon=44: uses cached observations (no new OpenSky fetch)
+      // and promotes the 40 nearest flights (including #44, excluding #0).
+      choose(globe.panel, "gods-eye-view-option-flights-models", "proximity");
+      for (let i = 0; i < 8; i++) await flush();
+      assert.equal(openSkyCalls, 1, "switching to proximity reuses cached observations");
+      const nearEast = czmlPackets(GODS_EYE_VIEW_FLIGHTS_FLAG).slice(1);
+      assert.equal(nearEast.filter((packet) => "model" in packet).length, 40);
+      assert.ok("model" in (nearEast.find((p) => p.id === "opensky-50002c") ?? {}));
+      assert.ok("point" in (nearEast.find((p) => p.id === "opensky-500000") ?? {}));
+
+      // Pan back to lon=0 in proximity mode: smoothly promotes flight #0 without re-fetching OpenSky.
+      globe.setViewBounds([-1, -1, 1, 1]);
+      globe.fireMoveEnd();
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      for (let i = 0; i < 6; i++) await flush();
+      assert.equal(openSkyCalls, 1, "proximity pan reuses cached observations");
+      const nearOrigin = czmlPackets(GODS_EYE_VIEW_FLIGHTS_FLAG).slice(1);
+      assert.ok("model" in (nearOrigin.find((p) => p.id === "opensky-500000") ?? {}));
+      assert.ok("point" in (nearOrigin.find((p) => p.id === "opensky-50002c") ?? {}));
+
+      // Switch flights to "all": all 45 flights get 3D models (still cached), persisted in project state.
+      const initialUpdatedAt = useAppStore
+        .getState()
+        .layers.find((l) => l.metadata?.[GODS_EYE_VIEW_FLIGHTS_FLAG] === true)?.metadata?.updatedAt;
+      choose(globe.panel, "gods-eye-view-option-flights-models", "all");
+      for (let i = 0; i < 8; i++) await flush();
+      assert.equal(openSkyCalls, 1);
+      assert.equal(
+        czmlPackets(GODS_EYE_VIEW_FLIGHTS_FLAG)
+          .slice(1)
+          .filter((packet) => "model" in packet).length,
+        45,
+      );
+      const afterCachedSwitchUpdatedAt = useAppStore
+        .getState()
+        .layers.find((l) => l.metadata?.[GODS_EYE_VIEW_FLIGHTS_FLAG] === true)?.metadata?.updatedAt;
+      assert.equal(
+        afterCachedSwitchUpdatedAt,
+        initialUpdatedAt,
+        "cached model-mode redraw does not advance upstream snapshot timestamp",
+      );
+
+      // Panning in "all" mode with <= 250 flights should not trigger an extra refresh or redraw.
+      globe.setViewBounds([20, -1, 22, 1]);
+      globe.fireMoveEnd();
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      assert.equal(openSkyCalls, 1);
+
+      assert.deepEqual((godsEyeViewPlugin.getProjectState?.() as { options?: unknown }).options, {
+        flights: { models: "all" },
+        militaryFlights: { models: "all" },
+      });
+
+      // Reset both back to default "off": options object disappears from saved state.
+      choose(globe.panel, "gods-eye-view-option-flights-models", "off");
+      choose(globe.panel, "gods-eye-view-option-militaryFlights-models", "off");
+      for (let i = 0; i < 8; i++) await flush();
+      assert.equal(
+        "options" in ((godsEyeViewPlugin.getProjectState?.() ?? {}) as Record<string, unknown>),
+        false,
+      );
+    } finally {
+      godsEyeViewPlugin.deactivate?.(globe.app);
+      godsEyeViewPlugin.applyProjectState?.(globe.app, {});
+      useAppStore.setState({ layers: [] });
+      globalThis.fetch = originalFetch;
+      console.warn = originalWarn;
+    }
+  });
+
+  it("updates proximity 3D models on sub-degree pans that change the nearest-40 set", async () => {
+    const originalFetch = globalThis.fetch;
+    let openSkyCalls = 0;
+    const nowSec = Date.now() / 1000;
+    // 39 stationary aircraft at lon=0.2, aircraft A at lon=0, aircraft B at lon=0.4.
+    const openSkyStates = [
+      ...Array.from({ length: 39 }, (_, index) => [
+        (0x600000 + index).toString(16),
+        `MID${index}`,
+        "US",
+        null,
+        nowSec,
+        0.2,
+        0,
+        10_000,
+        false,
+        0,
+        90,
+        0,
+        null,
+        10_000,
+      ]),
+      ["6000aa", "WESTA", "US", null, nowSec, 0, 0, 10_000, false, 0, 90, 0, null, 10_000],
+      ["6000bb", "EASTB", "US", null, nowSec, 0.4, 0, 10_000, false, 0, 90, 0, null, 10_000],
+    ];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("opensky/states")) {
+        openSkyCalls += 1;
+        return new Response(JSON.stringify({ time: nowSec, states: openSkyStates }), {
+          status: 200,
+        });
+      }
+      if (url.includes("adsbdb/aircraft")) {
+        return new Response(JSON.stringify({ response: { aircraft: null } }), { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+    const originalWarn = console.warn;
+    console.warn = () => {};
+    const globe = makeGlobe();
+    try {
+      useAppStore.setState({ layers: [] });
+      // Center at lon=0 -> A (0.0) is in nearest 40, B (0.4) is excluded.
+      globe.setViewBounds([-1, -1, 1, 1]);
+      godsEyeViewPlugin.applyProjectState?.(globe.app, {
+        earthquakes: false,
+        satellites: false,
+        flights: true,
+        options: { flights: { models: "proximity" } },
+      });
+      godsEyeViewPlugin.activate?.(globe.app);
+      for (let i = 0; i < 8; i++) await flush();
+
+      const packets = () => {
+        const layer = useAppStore
+          .getState()
+          .layers.find((l) => l.metadata?.[GODS_EYE_VIEW_FLIGHTS_FLAG] === true);
+        return ((layer?.source?.czmlData as Array<Record<string, unknown>>) ?? []).slice(1);
+      };
+      assert.equal(openSkyCalls, 1);
+      assert.ok("model" in (packets().find((p) => p.id === "opensky-6000aa") ?? {}));
+      assert.ok("point" in (packets().find((p) => p.id === "opensky-6000bb") ?? {}));
+
+      // Pan center by 0.4 deg to lon=0.4 (still rounds to 0 under whole-degree buckets).
+      globe.setViewBounds([-0.6, -1, 1.4, 1]);
+      globe.fireMoveEnd();
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      for (let i = 0; i < 6; i++) await flush();
+
+      assert.equal(openSkyCalls, 1, "sub-degree proximity pan reuses cached observations");
+      assert.ok(
+        "model" in (packets().find((p) => p.id === "opensky-6000bb") ?? {}),
+        "aircraft B promoted to 3D model after sub-degree pan",
+      );
+      assert.ok(
+        "point" in (packets().find((p) => p.id === "opensky-6000aa") ?? {}),
+        "aircraft A demoted to point after sub-degree pan",
+      );
+    } finally {
+      godsEyeViewPlugin.deactivate?.(globe.app);
+      godsEyeViewPlugin.applyProjectState?.(globe.app, {});
+      useAppStore.setState({ layers: [] });
+      globalThis.fetch = originalFetch;
+      console.warn = originalWarn;
     }
   });
 });
@@ -999,16 +1417,6 @@ describe("God's Eye View reattach", () => {
 
 describe("God's Eye View keyed feeds", () => {
   it("streams AIS vessels only once a key is saved in the panel, never into the project", async () => {
-    const values = new Map<string, string>();
-    const storageDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-    Object.defineProperty(globalThis, "localStorage", {
-      configurable: true,
-      value: {
-        getItem: (key: string) => values.get(key) ?? null,
-        setItem: (key: string, value: string) => void values.set(key, value),
-        removeItem: (key: string) => void values.delete(key),
-      },
-    });
     const sockets: Array<{
       url: string;
       readyState: number;
@@ -1039,7 +1447,7 @@ describe("God's Eye View keyed feeds", () => {
     } as unknown as typeof WebSocket;
     const net = stubFetch();
     const globe = makeGlobe();
-    const Event = () => (globe.panel.ownerDocument.defaultView as Window).Event;
+    const Event = () => (globe.panel.ownerDocument.defaultView as Window & typeof globalThis).Event;
     try {
       useAppStore.setState({ layers: [] });
       globe.setViewBounds([-75, 40, -73, 41.5]);
@@ -1068,7 +1476,7 @@ describe("God's Eye View keyed feeds", () => {
       save?.dispatchEvent(new (Event())("click"));
       for (let i = 0; i < 4; i++) await flush();
 
-      assert.equal(values.get("geolibre.godsEyeView.apiKey.aisstream"), "secret-ais-key");
+      assert.equal(globe.credentialValues.get("aisstream"), "secret-ais-key");
       assert.equal(sockets.length, 1);
       assert.equal(sockets[0].url, "wss://stream.aisstream.io/v0/stream");
       assert.match(row()?.textContent ?? "", /Connecting to AISStream/);
@@ -1107,7 +1515,13 @@ describe("God's Eye View keyed feeds", () => {
             time_utc: new Date().toISOString().replace("T", " "),
           },
           Message: {
-            PositionReport: { UserID: 123456789, Latitude: 40.7, Longitude: -74, Sog: 5, Cog: 90 },
+            PositionReport: {
+              UserID: 123456789,
+              Latitude: 40.7,
+              Longitude: -74,
+              Sog: 5,
+              Cog: 90,
+            },
           },
         }),
       });
@@ -1128,7 +1542,7 @@ describe("God's Eye View keyed feeds", () => {
       for (let i = 0; i < 4; i++) await flush();
       assert.equal(sockets.length, 2);
 
-      const state = godsEyeViewPlugin.getProjectState?.(globe.app);
+      const state = godsEyeViewPlugin.getProjectState?.();
       assert.equal((state as Record<string, unknown>).vessels, true);
       assert.doesNotMatch(JSON.stringify(state), /secret-ais-key/);
       assert.ok(
@@ -1138,8 +1552,6 @@ describe("God's Eye View keyed feeds", () => {
       godsEyeViewPlugin.deactivate?.(globe.app);
       net.restore();
       globalThis.WebSocket = originalWebSocket;
-      if (storageDescriptor) Object.defineProperty(globalThis, "localStorage", storageDescriptor);
-      else delete (globalThis as { localStorage?: unknown }).localStorage;
     }
   });
 });

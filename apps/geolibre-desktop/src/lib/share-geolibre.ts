@@ -13,6 +13,8 @@ import {
   serializeProject,
 } from "@geolibre/core";
 import { readDeploymentEnvValue, type EnvRecord } from "./deployment-env";
+import { EXPECTED_STATUS_HEADER } from "./diagnostics";
+import { isSerializationTooLargeError } from "./project-serialization-limits";
 import { getShareFetch } from "./share-fetch";
 
 /** `organization` is readable by every signed-in member of the owning organization. */
@@ -82,6 +84,8 @@ export interface ShareUploadResult {
    * returns a plain link, so the UI must not present them as applied.
    */
   unconfirmedSettings: ShareLinkSetting[];
+  /** Authoritative version count on the server (>= 1, defaulting to 1). */
+  versionCount: number;
 }
 
 /** A link setting whose application the server must confirm in its response. */
@@ -322,6 +326,7 @@ interface ShareProjectResponse {
     role?: ShareRole;
     expiresAt?: string | null;
     hasPassword?: boolean;
+    versionCount?: number;
   };
 }
 
@@ -357,9 +362,27 @@ export async function uploadProjectToShare(
   let safeContent: string;
   try {
     safeContent = sanitizeSharedProjectContent(options.content);
-  } catch {
+  } catch (error) {
+    // A project past the engine's string cap is a size problem the dialog
+    // explains, not a validation failure.
+    if (isSerializationTooLargeError(error)) throw error;
     throw new Error("The project could not be validated before sharing.");
   }
+
+  // Built before the request rather than inline: the content is escaped into a
+  // JSON string, so the body is longer than the project text and can pass the
+  // engine's string cap on its own. Thrown inside the request's try block, that
+  // read as a network failure (GeoLibre#3025).
+  const body = JSON.stringify({
+    filename: options.filename,
+    content: safeContent,
+    visibility: options.visibility,
+    ...(options.organizationId ? { organizationId: options.organizationId } : {}),
+    ...(options.groupIds?.length ? { groupIds: options.groupIds } : {}),
+    ...(options.role ? { role: options.role } : {}),
+    ...(options.expiresIn ? { expiresIn: options.expiresIn } : {}),
+    ...(options.password ? { password: options.password } : {}),
+  });
 
   let response: Response;
   try {
@@ -369,16 +392,7 @@ export async function uploadProjectToShare(
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({
-        filename: options.filename,
-        content: safeContent,
-        visibility: options.visibility,
-        ...(options.organizationId ? { organizationId: options.organizationId } : {}),
-        ...(options.groupIds?.length ? { groupIds: options.groupIds } : {}),
-        ...(options.role ? { role: options.role } : {}),
-        ...(options.expiresIn ? { expiresIn: options.expiresIn } : {}),
-        ...(options.password ? { password: options.password } : {}),
-      }),
+      body,
       signal,
     });
   } catch (error) {
@@ -415,6 +429,12 @@ export async function uploadProjectToShare(
   }
   if (options.expiresIn && !project.expiresAt) unconfirmedSettings.push("expiry");
   if (options.password && project.hasPassword !== true) unconfirmedSettings.push("password");
+  const versionCount =
+    typeof project.versionCount === "number" &&
+    Number.isInteger(project.versionCount) &&
+    project.versionCount >= 1
+      ? project.versionCount
+      : 1;
   return {
     id: project.id,
     username: project.username ?? "",
@@ -426,6 +446,7 @@ export async function uploadProjectToShare(
     expiresAt: project.expiresAt,
     hasPassword: project.hasPassword,
     unconfirmedSettings,
+    versionCount,
   };
 }
 
@@ -440,6 +461,22 @@ export interface FetchSharesOptions {
   fetchImpl?: typeof fetch;
 }
 
+/**
+ * The share server has no share-link management API. The hosted
+ * share.geolibre.app publishes projects but only the self-hosted GeoLibre
+ * server lists and revokes share links, so a 404 here means "not supported",
+ * not "your links are gone".
+ */
+export class ShareLinksUnsupportedError extends Error {
+  readonly host: string;
+
+  constructor(host: string) {
+    super(`${host} does not manage share links.`);
+    this.name = "ShareLinksUnsupportedError";
+    this.host = host;
+  }
+}
+
 export async function fetchProjectShares(options: FetchSharesOptions): Promise<ActiveShare[]> {
   const token = options.token.trim();
   if (!token) {
@@ -452,32 +489,72 @@ export async function fetchProjectShares(options: FetchSharesOptions): Promise<A
   }
   const base = resolved.replace(/\/+$/, "");
   const fetchImpl = options.fetchImpl ?? getShareFetch();
-  const timeout = AbortSignal.timeout(UPLOAD_TIMEOUT_MS);
-  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  const MAX_SHARE_PAGES = 100;
+  const rawShares: unknown[] = [];
+  const seenIds = new Set<string>();
+  let offset = 0;
+  let limit = 100;
+  let completed = false;
 
-  let response: Response;
-  try {
-    response = await fetchImpl(`${base}/api/shares`, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: "application/json",
-      },
-      signal,
-    });
-  } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") throw error;
-    throw new Error(`Could not reach ${hostOf(base)}. Check your internet connection.`);
+  for (let page = 0; page < MAX_SHARE_PAGES; page += 1) {
+    const timeout = AbortSignal.timeout(UPLOAD_TIMEOUT_MS);
+    const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    const url =
+      offset === 0 ? `${base}/api/shares` : `${base}/api/shares?limit=${limit}&offset=${offset}`;
+    let response: Response;
+    try {
+      response = await fetchImpl(url, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/json",
+          // A 404 means "not supported" (ShareLinksUnsupportedError above), so
+          // Diagnostics records it as info. The Diagnostics fetch wrapper strips
+          // this client-only marker before the request leaves.
+          [EXPECTED_STATUS_HEADER]: "404",
+        },
+        signal,
+      });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") throw error;
+      throw new Error(`Could not reach ${hostOf(base)}. Check your internet connection.`);
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      throw new Error("Invalid or expired API token.");
+    }
+    if (response.status === 404) {
+      throw new ShareLinksUnsupportedError(hostOf(base));
+    }
+    if (!response.ok) {
+      throw new Error(`Failed to fetch shares (HTTP ${response.status}).`);
+    }
+
+    const payload = (await response.json().catch(() => ({}))) as {
+      shares?: unknown[];
+      total?: unknown;
+      limit?: unknown;
+    };
+    const pageShares = Array.isArray(payload.shares) ? payload.shares : [];
+    for (const raw of pageShares) {
+      const id = String(((raw ?? {}) as Record<string, unknown>).id || "");
+      if (id && seenIds.has(id)) continue;
+      if (id) seenIds.add(id);
+      rawShares.push(raw);
+    }
+    const total = typeof payload.total === "number" ? payload.total : null;
+    if (typeof payload.limit === "number" && payload.limit > 0) {
+      limit = payload.limit;
+    }
+    offset += pageShares.length;
+    if (total === null || pageShares.length === 0 || offset >= total) {
+      completed = true;
+      break;
+    }
+  }
+  if (!completed) {
+    throw new Error("Too many shares to fetch; pagination limit reached.");
   }
 
-  if (response.status === 401 || response.status === 403) {
-    throw new Error("Invalid or expired API token.");
-  }
-  if (!response.ok) {
-    throw new Error(`Failed to fetch shares (HTTP ${response.status}).`);
-  }
-
-  const payload = (await response.json().catch(() => ({}))) as { shares?: unknown[] };
-  const rawShares = Array.isArray(payload.shares) ? payload.shares : [];
   return rawShares
     .map((raw) => {
       const item = (raw ?? {}) as Record<string, unknown>;
@@ -620,9 +697,16 @@ export async function updateSharedProjectContent(
   let safeContent: string;
   try {
     safeContent = sanitizeSharedProjectContent(options.content);
-  } catch {
+  } catch (error) {
+    if (isSerializationTooLargeError(error)) throw error;
     throw new Error("The project could not be validated before saving.");
   }
+  // Built outside the request's try block, as in uploadProjectToShare, so a
+  // body past the string cap is not reported as a network failure.
+  const body = JSON.stringify({
+    content: safeContent,
+    expectedVersion: options.expectedVersion,
+  });
 
   let response: Response;
   try {
@@ -634,10 +718,7 @@ export async function updateSharedProjectContent(
           Authorization: `Bearer ${token}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({
-          content: safeContent,
-          expectedVersion: options.expectedVersion,
-        }),
+        body,
         signal,
       },
     );

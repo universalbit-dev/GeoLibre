@@ -1,6 +1,16 @@
 // Code-split panels and dialogs mounted by DesktopShell. Each is loaded on
-// first render and falls back to a no-op component if its chunk fails to load.
+// first render, with fallbacks that keep the shell usable if a chunk fails to load.
 import { lazy } from "react";
+import { OgcProcessesLoadError } from "../processing/OgcProcessesLoadError";
+
+export const OgcProcessesDialog = lazy(() =>
+  import("../processing/OgcProcessesDialog")
+    .then((module) => ({ default: module.OgcProcessesDialog }))
+    .catch((error) => {
+      console.error("Failed to load OgcProcessesDialog", error);
+      return { default: OgcProcessesLoadError };
+    }),
+);
 
 export const ProcessingDialog = lazy(() =>
   import("../processing/ProcessingDialog")
@@ -70,6 +80,20 @@ export const BatchToolsDialog = lazy(() =>
       console.error("Failed to load BatchToolsDialog", error);
       const Fallback = (() =>
         null) as unknown as typeof import("../processing/BatchToolsDialog").BatchToolsDialog;
+      return { default: Fallback };
+    }),
+);
+
+export const ObiaWorkbenchPanel = lazy(() =>
+  import("../processing/obia/ObiaWorkbenchPanel")
+    .then((module) => ({
+      default: module.ObiaWorkbenchPanel,
+    }))
+    .catch((error) => {
+      // Same chunk-load fallback rationale as ProcessingDialog above.
+      console.error("Failed to load ObiaWorkbenchPanel", error);
+      const Fallback = (() =>
+        null) as unknown as typeof import("../processing/obia/ObiaWorkbenchPanel").ObiaWorkbenchPanel;
       return { default: Fallback };
     }),
 );

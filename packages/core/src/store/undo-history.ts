@@ -1,7 +1,8 @@
 /**
  * Undo/redo for the app store. zundo's `temporal` middleware tracks only the
  * project-data fields that {@link partializeHistory} lists (layers, groups,
- * basemap, story map, comments); every other field, including the whole `ui`
+ * basemap, story map, comments, dashboard widgets, legend); every other field,
+ * including the whole `ui`
  * dialog sub-state, selection and the camera, is outside the history, so
  * changing it never records an undo step and undo/redo never reverts it.
  *
@@ -9,6 +10,7 @@
  * rather than importing it, so the slices (whose `newProject`/`loadProject`
  * call {@link clearHistory}) can depend on this module without a cycle.
  */
+import type { FeatureCollection } from "geojson";
 import { shallow } from "zustand/shallow";
 import type { StoreApi } from "zustand";
 import type { TemporalState, ZundoOptions } from "zundo";
@@ -19,7 +21,28 @@ import {
   leadingDebounce,
   trimHistoryBySize,
 } from "../history";
-import type { GeoLibreProject, LayerGroup } from "../types";
+import { scrubPrintLayoutForLayers } from "../print-layout-config";
+import { getRegionalBasemapByStyleUrl } from "../regional-basemaps";
+import {
+  DEFAULT_BASEMAP,
+  type GeoLibreLayer,
+  type GeoLibreProject,
+  type LayerGroup,
+} from "../types";
+import {
+  materializeLayerGeoJson,
+  pruneVectorDatasets,
+  resolveLayerGeoArrow,
+} from "../vector-dataset-store";
+import {
+  IDENTITY_VECTOR_PATCH,
+  applyVectorFeaturePatch,
+  attachHistoryLayerPatch,
+  computeVectorFeatureDiff,
+  getHistoryLayerPatch,
+  type VectorFeaturePatch,
+} from "../vector-diff";
+import { scrubAttributeTableDrafts, scrubSecondaryPaneLayerVisibility } from "./layer-removal";
 import type { AppState } from "./types";
 
 /** The fields undo/redo snapshots, restores and compares. */
@@ -31,8 +54,12 @@ export type HistoryState = Pick<
   | "basemapVisible"
   | "basemapOpacity"
   | "blankBackgroundColor"
+  | "basemapLabelLanguage"
   | "storymap"
   | "comments"
+  | "widgets"
+  | "appParameters"
+  | "legend"
 >;
 
 /** The parts of the bound store the history functions use. */
@@ -97,11 +124,55 @@ export function subscribeProjectRestoreHistory(listener: () => void): () => void
   return () => projectRestoreHistoryListeners.delete(listener);
 }
 
+/**
+ * An undo history that replaces the store's own while it is installed. A live
+ * collaboration session installs one backed by a per-user CRDT undo manager
+ * (#3530): the store's snapshot history would revert collaborators' edits along
+ * with the user's, so while a delegate is set the store records no history and
+ * {@link undo} / {@link redo} go to the delegate.
+ */
+export interface HistoryDelegate {
+  undo: () => void;
+  redo: () => void;
+  canUndo: () => boolean;
+  canRedo: () => boolean;
+}
+
+let historyDelegate: HistoryDelegate | null = null;
+
+/**
+ * Install (or, with `null`, remove) the {@link HistoryDelegate}. Either way the
+ * store's own history is cleared: entries recorded before a session describe a
+ * project the session has since replaced, and none are recorded during one.
+ *
+ * @param delegate - The history to use, or `null` to go back to the store's.
+ */
+export function setHistoryDelegate(delegate: HistoryDelegate | null): void {
+  historyDelegate = delegate;
+  clearHistory();
+  notifyProjectRestoreHistory();
+}
+
+/**
+ * Tell undo/redo availability listeners that the delegate's stacks changed.
+ * They subscribe through {@link subscribeProjectRestoreHistory}.
+ */
+export function notifyHistoryDelegateChanged(): void {
+  notifyProjectRestoreHistory();
+}
+
+/**
+ * Whether undo has something to do beyond the store's snapshot stack: a
+ * whole-project restore, or the installed {@link HistoryDelegate}'s history.
+ */
 export function canUndoProjectRestore(): boolean {
+  if (historyDelegate) return historyDelegate.canUndo();
   return projectRestoreUndo !== null;
 }
 
+/** The redo counterpart of {@link canUndoProjectRestore}. */
 export function canRedoProjectRestore(): boolean {
+  if (historyDelegate) return historyDelegate.canRedo();
   return projectRestoreRedo !== null;
 }
 
@@ -122,6 +193,321 @@ export function registerProjectRestoreHistory(
   notifyProjectRestoreHistory();
 }
 
+/** Minimum feature count required before delta-compressing a history layer. */
+const HISTORY_DIFF_MIN_FEATURES = 2;
+
+/**
+ * Create a lightweight history layer stub that omits `geojson` and attaches a
+ * reversible {@link VectorFeaturePatch} via WeakMap so undo/redo can reconstruct
+ * the exact FeatureCollection without pinning full dataset copies in history.
+ */
+function makePatchedHistoryLayer(layer: GeoLibreLayer, patch: VectorFeaturePatch): GeoLibreLayer {
+  const { geojson: _stripped, ...rest } = layer;
+  const stub = rest as GeoLibreLayer;
+  attachHistoryLayerPatch(stub, patch);
+  return stub;
+}
+
+/**
+ * Compact the newest snapshot in `pastStates` against the current live layers:
+ * whenever a layer's `geojson` changed incrementally (e.g. attribute edit, vertex
+ * edit, or feature insert/delete), replace the snapshot's full `geojson` with a
+ * lightweight op-based {@link VectorFeaturePatch}. Also replace earlier adjacent
+ * snapshots that held the exact same `geojson` reference with
+ * {@link IDENTITY_VECTOR_PATCH} so the old FeatureCollection can be GC'd at once.
+ */
+function compactLatestPastSnapshot(): void {
+  const store = boundStore();
+  const temporalStore = store.temporal;
+  const { pastStates } = temporalStore.getState();
+  if (pastStates.length === 0) return;
+
+  const topIndex = pastStates.length - 1;
+  const topSnap = pastStates[topIndex];
+  const prevLayers = topSnap?.layers;
+  if (!prevLayers || prevLayers.length === 0) return;
+
+  const currById = new Map(store.getState().layers.map((layer) => [layer.id, layer]));
+  const replacedByLayerId = new Map<string, FeatureCollection>();
+  let topChanged = false;
+
+  const nextTopLayers = prevLayers.map((prevLayer) => {
+    if (!prevLayer.geojson) return prevLayer;
+    const currLayer = currById.get(prevLayer.id);
+    if (!currLayer?.geojson || currLayer.geojson === prevLayer.geojson) return prevLayer;
+    const patch = computeVectorFeatureDiff(prevLayer.geojson, currLayer.geojson, {
+      minFeatures: HISTORY_DIFF_MIN_FEATURES,
+    });
+    if (!patch) return prevLayer;
+    topChanged = true;
+    replacedByLayerId.set(prevLayer.id, prevLayer.geojson);
+    return makePatchedHistoryLayer(prevLayer, patch);
+  });
+
+  if (!topChanged) return;
+
+  const nextPast = pastStates.slice();
+  nextPast[topIndex] = { ...topSnap, layers: nextTopLayers };
+
+  // Strip the same superseded FeatureCollection reference from contiguous older
+  // snapshots (created by non-geometry edits like opacity/style changes) so the
+  // old FeatureCollection becomes eligible for GC immediately.
+  for (const [layerId, supersededGeojson] of replacedByLayerId) {
+    for (let k = topIndex - 1; k >= 0; k--) {
+      const snap = nextPast[k];
+      if (!snap?.layers) break;
+      const idx = snap.layers.findIndex((l) => l.id === layerId);
+      if (idx < 0) break;
+      const candidate = snap.layers[idx];
+      if (candidate.geojson !== supersededGeojson) break;
+      const updatedLayers = snap.layers.slice();
+      updatedLayers[idx] = makePatchedHistoryLayer(candidate, IDENTITY_VECTOR_PATCH);
+      nextPast[k] = { ...snap, layers: updatedLayers };
+    }
+  }
+
+  temporalStore.setState({ pastStates: nextPast });
+}
+
+/**
+ * Reconcile a burst-coalesced edit (when `leadingDebounce` suppresses pushing a
+ * new snapshot) with any delta-compressed layer on top of `pastStates`.
+ *
+ * @returns `true` if any delta stub expanded into a full snapshot or changed size.
+ */
+function reconcileCoalescedPastSnapshot(
+  pastState: Partial<HistoryState> | undefined,
+  currentState: Partial<HistoryState> | undefined,
+): boolean {
+  const temporalStore = boundStore().temporal;
+  const { pastStates } = temporalStore.getState();
+  if (pastStates.length === 0) return false;
+
+  const topIndex = pastStates.length - 1;
+  const topSnap = pastStates[topIndex];
+  if (!topSnap?.layers?.length) return false;
+
+  const beforeLayers = new Map((pastState?.layers ?? []).map((l) => [l.id, l]));
+  const afterLayers = new Map((currentState?.layers ?? []).map((l) => [l.id, l]));
+  let changed = false;
+
+  const updatedLayers = topSnap.layers.map((layer) => {
+    const existingPatch = getHistoryLayerPatch(layer);
+    if (!existingPatch) return layer;
+    const beforeLayer = beforeLayers.get(layer.id);
+    const afterLayer = afterLayers.get(layer.id);
+    if (beforeLayer?.geojson === afterLayer?.geojson) return layer;
+    if (!beforeLayer?.geojson) return layer;
+    // Reconstruct the true original pre-burst FeatureCollection from the state
+    // right before this coalesced step.
+    let originalBefore: FeatureCollection;
+    try {
+      originalBefore = applyVectorFeaturePatch(beforeLayer.geojson, existingPatch, "inverse");
+    } catch (error) {
+      console.warn(
+        "[GeoLibre] Could not reconcile coalesced history patch; falling back to intermediate pre-step snapshot.",
+        error,
+      );
+      changed = true;
+      return { ...layer, geojson: beforeLayer.geojson };
+    }
+    changed = true;
+    if (afterLayer?.geojson) {
+      const recomputed = computeVectorFeatureDiff(originalBefore, afterLayer.geojson, {
+        minFeatures: HISTORY_DIFF_MIN_FEATURES,
+      });
+      if (recomputed) {
+        return makePatchedHistoryLayer(layer, recomputed);
+      }
+    }
+    return { ...layer, geojson: originalBefore };
+  });
+
+  if (changed) {
+    const nextPast = pastStates.slice();
+    nextPast[topIndex] = { ...topSnap, layers: updatedLayers };
+    temporalStore.setState({ pastStates: nextPast });
+  }
+  return changed;
+}
+
+/**
+ * Hydrate any delta-compressed layer stubs in the top entry of `stack` (`pastStates`
+ * for undo, `futureStates` for redo) against the current live layers, returning
+ * the applied patches keyed by layer ID so the opposite stack entry can be
+ * re-compacted right after `temporal.undo()` / `temporal.redo()`.
+ */
+/**
+ * Hydrate any delta-compacted layers on the top entry of `stack` right before
+ * zundo pops it. Returns the patches that were applied so the inverse stack
+ * can immediately re-compact the previous live snapshot, or `null` if a patch
+ * failed to apply (in which case the corrupted top entry is dropped so undo or
+ * redo never silently applies metadata while leaving stale features intact).
+ */
+function hydrateTopHistoryEntry(
+  stack: "pastStates" | "futureStates",
+  direction: "inverse" | "forward",
+  liveLayers: readonly GeoLibreLayer[],
+): Map<string, VectorFeaturePatch> | null {
+  const applied = new Map<string, VectorFeaturePatch>();
+  const temporalStore = boundStore().temporal;
+  const entries = temporalStore.getState()[stack];
+  if (entries.length === 0) return applied;
+
+  const topIndex = entries.length - 1;
+  const topSnap = entries[topIndex];
+  if (!topSnap?.layers?.length) return applied;
+
+  const liveById = new Map(liveLayers.map((layer) => [layer.id, layer]));
+  let changed = false;
+  let failed = false;
+
+  const hydratedLayers = topSnap.layers.map((layer) => {
+    const patch = getHistoryLayerPatch(layer);
+    if (!patch) return layer;
+    const liveLayer = liveById.get(layer.id);
+    const liveGeojson = materializeLayerGeoJson(liveLayer);
+    if (!liveGeojson) return layer;
+    try {
+      const restoredGeojson = applyVectorFeaturePatch(liveGeojson, patch, direction);
+      applied.set(layer.id, patch);
+      changed = true;
+      return { ...layer, geojson: restoredGeojson };
+    } catch (error) {
+      console.warn(
+        `[GeoLibre] Could not apply ${direction} history patch for layer "${layer.id}"; dropping stale history entry to avoid partial state restore.`,
+        error,
+      );
+      failed = true;
+      return layer;
+    }
+  });
+
+  if (failed) {
+    // Clear the remaining entries on this stack so older delta stubs cannot be
+    // applied against a diverged live state on subsequent undo/redo calls.
+    temporalStore.setState({ [stack]: [] });
+    return null;
+  }
+
+  if (changed) {
+    const nextEntries = entries.slice();
+    nextEntries[topIndex] = { ...topSnap, layers: hydratedLayers };
+    temporalStore.setState({ [stack]: nextEntries });
+  }
+  return applied;
+}
+
+/**
+ * Re-compact the top entry of `stack` after `temporal.undo()` / `temporal.redo()`
+ * moved the previous live state onto it.
+ */
+function compactTopStackWithPatches(
+  stack: "pastStates" | "futureStates",
+  patches: ReadonlyMap<string, VectorFeaturePatch>,
+): void {
+  if (patches.size === 0) return;
+  const temporalStore = boundStore().temporal;
+  const entries = temporalStore.getState()[stack];
+  if (entries.length === 0) return;
+
+  const topIndex = entries.length - 1;
+  const topSnap = entries[topIndex];
+  if (!topSnap?.layers?.length) return;
+
+  let changed = false;
+  const nextLayers = topSnap.layers.map((layer) => {
+    const patch = patches.get(layer.id);
+    if (!patch || !layer.geojson) return layer;
+    changed = true;
+    return makePatchedHistoryLayer(layer, patch);
+  });
+
+  if (changed) {
+    const nextEntries = entries.slice();
+    nextEntries[topIndex] = { ...topSnap, layers: nextLayers };
+    temporalStore.setState({ [stack]: nextEntries });
+  }
+}
+
+/**
+ * Hydrate boundary delta stubs on `pastStates` / `futureStates` if an
+ * untracked `withoutHistory` mutation replaced or removed a layer's `geojson`.
+ *
+ * @returns `true` if a `pastStates` boundary stub expanded into a full snapshot.
+ */
+function rehydrateBoundaryDeltasIfNeeded(
+  beforeGeojsonById: ReadonlyMap<string, FeatureCollection>,
+): boolean {
+  if (beforeGeojsonById.size === 0) return false;
+  const store = boundStore();
+  const afterById = new Map(store.getState().layers.map((layer) => [layer.id, layer]));
+  const changedIds = new Set<string>();
+  for (const [id, beforeGeojson] of beforeGeojsonById) {
+    if (afterById.get(id)?.geojson !== beforeGeojson) {
+      changedIds.add(id);
+    }
+  }
+  if (changedIds.size === 0) return false;
+
+  const temporalStore = store.temporal;
+  const hydrateBoundary = (
+    stack: "pastStates" | "futureStates",
+    direction: "inverse" | "forward",
+  ): boolean => {
+    const entries = temporalStore.getState()[stack];
+    if (entries.length === 0) return false;
+    const topIndex = entries.length - 1;
+    const topSnap = entries[topIndex];
+    if (!topSnap?.layers?.length) return false;
+    let changed = false;
+    const nextLayers = topSnap.layers.map((layer) => {
+      if (!changedIds.has(layer.id)) return layer;
+      const patch = getHistoryLayerPatch(layer);
+      if (!patch) return layer;
+      const base = beforeGeojsonById.get(layer.id);
+      if (!base) return layer;
+      changed = true;
+      try {
+        return { ...layer, geojson: applyVectorFeaturePatch(base, patch, direction) };
+      } catch (error) {
+        console.warn(
+          `[GeoLibre] Could not rehydrate ${stack} boundary patch for layer "${layer.id}"; preserving prior features.`,
+          error,
+        );
+        return { ...layer, geojson: base };
+      }
+    });
+    if (changed) {
+      const nextEntries = entries.slice();
+      nextEntries[topIndex] = { ...topSnap, layers: nextLayers };
+      temporalStore.setState({ [stack]: nextEntries });
+    }
+    return changed;
+  };
+
+  const pastExpanded = hydrateBoundary("pastStates", "inverse");
+  hydrateBoundary("futureStates", "forward");
+  return pastExpanded;
+}
+
+/** Collect all datasetIds still reachable from live layers or undo/redo history and prune the rest. */
+function reclaimUnreferencedVectorDatasets(): void {
+  const store = boundStore();
+  const activeIds = new Set<string>();
+  const collect = (layers: readonly { datasetId?: string }[] | undefined) => {
+    if (!layers) return;
+    for (const layer of layers) {
+      if (layer.datasetId) activeIds.add(layer.datasetId);
+    }
+  };
+  collect(store.getState().layers);
+  const { pastStates, futureStates } = store.temporal.getState();
+  for (const snap of pastStates) collect(snap.layers);
+  for (const snap of futureStates) collect(snap.layers);
+  pruneVectorDatasets(activeIds);
+}
+
 /**
  * Drop the oldest undo snapshots once their combined feature payload exceeds the
  * configured budget, bounding the memory held by history when a large vector
@@ -136,6 +522,7 @@ function pruneHistoryBySize(): void {
   if (trimmed.length !== pastStates.length) {
     temporalStore.setState({ pastStates: trimmed });
   }
+  reclaimUnreferencedVectorDatasets();
 }
 
 /**
@@ -151,8 +538,17 @@ export function partializeHistory(s: AppState): HistoryState {
     basemapVisible: s.basemapVisible,
     basemapOpacity: s.basemapOpacity,
     blankBackgroundColor: s.blankBackgroundColor,
+    basemapLabelLanguage: s.basemapLabelLanguage,
     storymap: s.storymap,
     comments: s.comments,
+    // Widgets and legend entries reference layers, and deleting a layer
+    // scrubs them; tracking them makes undoing a delete (or a snapshot layer
+    // restore) bring them back with the layer instead of leaving them lost or
+    // dangling. Secondary panes and the Print Layout are deliberately not
+    // tracked (see finishHistoryStep).
+    widgets: s.widgets,
+    appParameters: s.appParameters,
+    legend: s.legend,
   };
 }
 
@@ -169,15 +565,20 @@ export function createHistoryOptions(): ZundoOptions<AppState, HistoryState> {
     // new object, so real edits differ while an unchanged null stays equal.
     // `layerGroups` is compared ignoring `collapsed`, which is a UI preference
     // excluded from undo (see toggleLayerGroupCollapsed).
-    // `comments` is compared shallowly by reference.
+    // `comments` and `widgets` are compared shallowly by reference, and
+    // `legend` by reference: setLegend always stores a new object.
     equality: (a, b) =>
       a.basemapStyleUrl === b.basemapStyleUrl &&
       a.basemapVisible === b.basemapVisible &&
       a.basemapOpacity === b.basemapOpacity &&
       a.blankBackgroundColor === b.blankBackgroundColor &&
+      a.basemapLabelLanguage === b.basemapLabelLanguage &&
       a.storymap === b.storymap &&
       shallow(a.layers, b.layers) &&
       shallow(a.comments, b.comments) &&
+      shallow(a.widgets, b.widgets) &&
+      shallow(a.appParameters, b.appParameters) &&
+      a.legend === b.legend &&
       layerGroupsEqualForHistory(a.layerGroups, b.layerGroups),
     limit: 100,
     // Group rapid bursts (slider drags) into one entry; window is 0 in tests.
@@ -191,6 +592,8 @@ export function createHistoryOptions(): ZundoOptions<AppState, HistoryState> {
       // burst-suppressed calls leave `pastStates` untouched, so skip the scan
       // unless a new snapshot was appended.
       return (...args: Parameters<typeof debounced>) => {
+        // A history delegate owns undo for now; record nothing here.
+        if (historyDelegate) return;
         const before = boundStore().temporal.getState().pastStates;
         debounced(...args);
         if (boundStore().temporal.getState().pastStates !== before) {
@@ -198,7 +601,17 @@ export function createHistoryOptions(): ZundoOptions<AppState, HistoryState> {
             projectRestoreRedo = null;
             notifyProjectRestoreHistory();
           }
+          compactLatestPastSnapshot();
           pruneHistoryBySize();
+        } else {
+          if (
+            reconcileCoalescedPastSnapshot(
+              args[0] as Partial<HistoryState> | undefined,
+              partializeHistory(boundStore().getState()),
+            )
+          ) {
+            pruneHistoryBySize();
+          }
         }
       };
     },
@@ -207,13 +620,87 @@ export function createHistoryOptions(): ZundoOptions<AppState, HistoryState> {
 
 /**
  * After an undo/redo restores the tracked slice, mark the project dirty and
- * drop a `selectedLayerId` that no longer points at an existing layer (selection
- * is intentionally not tracked in history, so it can dangle after a restore).
+ * drop references the step left pointing at a layer that no longer exists:
+ * the selection, the compare pin, per-pane layer visibility, and Print
+ * Layout data/atlas blocks. None of those is tracked in history (selection is
+ * UI state; panes carry their own camera and must stay in step with the
+ * untracked grid layout; the Print Layout composer keeps a local copy it
+ * writes back), so they are scrubbed the way deleting the layer would have
+ * scrubbed them.
  */
 function finishHistoryStep(previousBasemapStyleUrl: string): void {
   const s = boundStore().getState();
-  const selectionDangling =
-    s.selectedLayerId !== null && !s.layers.some((layer) => layer.id === s.selectedLayerId);
+  const layerIds = new Set(s.layers.map((layer) => layer.id));
+  const danglingPaneIds = new Set<string>();
+  for (const pane of s.secondaryMapViews) {
+    for (const id of Object.keys(pane.layerVisibility)) {
+      if (!layerIds.has(id)) danglingPaneIds.add(id);
+    }
+  }
+  const secondaryMapViews = scrubSecondaryPaneLayerVisibility(s.secondaryMapViews, danglingPaneIds);
+  const printLayout = scrubPrintLayoutForLayers(s.printLayout, layerIds);
+  // Drafts are not undoable, so a step that removes a layer would otherwise
+  // leave its drafts behind with no table to resolve them in.
+  const attributeTableDrafts = scrubAttributeTableDrafts(
+    s.ui.attributeTableDrafts,
+    Object.keys(s.ui.attributeTableDrafts).filter((id) => !layerIds.has(id)),
+  );
+  // The compare pin is session state too; a step that takes its layer away
+  // clears it, as removing the layer would, so redo cannot revive it.
+  const comparePinPatch =
+    s.comparePin && !layerIds.has(s.comparePin.layerId) ? { comparePin: null } : {};
+  const referencePatch = {
+    ...comparePinPatch,
+    ...(secondaryMapViews !== s.secondaryMapViews ? { secondaryMapViews } : {}),
+    ...(printLayout !== s.printLayout ? { printLayout } : {}),
+    ...(attributeTableDrafts !== s.ui.attributeTableDrafts
+      ? { ui: { ...s.ui, attributeTableDrafts } }
+      : {}),
+  };
+  const selectedLayer =
+    s.selectedLayerId !== null
+      ? (s.layers.find((layer) => layer.id === s.selectedLayerId) ?? null)
+      : null;
+  const selectionDangling = s.selectedLayerId !== null && selectedLayer === null;
+  // When the selected layer survives an undo/redo step, prune any selected
+  // feature IDs that no longer exist in its restored GeoJSON or GeoArrow dataset.
+  let featureSelectionPatch: Partial<AppState> = {};
+  if (
+    !selectionDangling &&
+    selectedLayer &&
+    (s.selectedFeatureId !== null || s.selectedFeatureIds.length > 0)
+  ) {
+    let validFeatureIds: Set<string> | null = null;
+    if (selectedLayer.geojson) {
+      validFeatureIds = new Set(
+        selectedLayer.geojson.features.map((feature, index) => String(feature.id ?? index)),
+      );
+    } else {
+      const batch = resolveLayerGeoArrow(selectedLayer);
+      if (batch) {
+        validFeatureIds = new Set<string>();
+        for (let i = 0; i < batch.featureCount; i++) {
+          validFeatureIds.add(String(batch.featureIds ? (batch.featureIds[i] ?? i) : i));
+        }
+      }
+    }
+    if (validFeatureIds) {
+      const survivingFeatureIds = s.selectedFeatureIds.filter((id) => validFeatureIds.has(id));
+      const survivingAnchor =
+        s.selectedFeatureId !== null && validFeatureIds.has(s.selectedFeatureId)
+          ? s.selectedFeatureId
+          : (survivingFeatureIds[0] ?? null);
+      if (
+        survivingFeatureIds.length !== s.selectedFeatureIds.length ||
+        survivingAnchor !== s.selectedFeatureId
+      ) {
+        featureSelectionPatch = {
+          selectedFeatureIds: survivingFeatureIds,
+          selectedFeatureId: survivingAnchor,
+        };
+      }
+    }
+  }
   // The basemap is in the undo history but the ellipsoid preference is not, so a
   // step that restores a *different* basemap can leave the two out of sync (e.g.
   // undoing a switch to Mars would keep the Mars radius under an Earth basemap).
@@ -233,6 +720,12 @@ function finishHistoryStep(previousBasemapStyleUrl: string): void {
           },
         }
       : {};
+  // A step recorded before the deployment disabled regional basemaps must not
+  // bring one back.
+  const basemapPatch: { basemapStyleUrl?: string } =
+    s.regionalBasemapPolicy === "block" && getRegionalBasemapByStyleUrl(s.basemapStyleUrl)
+      ? { basemapStyleUrl: DEFAULT_BASEMAP }
+      : {};
   boundStore().setState(
     selectionDangling
       ? {
@@ -241,9 +734,13 @@ function finishHistoryStep(previousBasemapStyleUrl: string): void {
           selectedFeatureId: null,
           selectedFeatureIds: [],
           ...ellipsoidPatch,
+          ...referencePatch,
         }
-      : { isDirty: true, ...ellipsoidPatch },
+      : { isDirty: true, ...featureSelectionPatch, ...ellipsoidPatch, ...referencePatch },
   );
+  // The basemap is tracked, so recording this correction as an edit would
+  // clear the redo stack and leave the regional basemap one undo step back.
+  if (basemapPatch.basemapStyleUrl) withoutHistory(() => boundStore().setState(basemapPatch));
   // The setState above must not leave a coalesce window open for the next edit.
   cancelHistoryCoalesce();
 }
@@ -255,6 +752,12 @@ function finishHistoryStep(previousBasemapStyleUrl: string): void {
  * reconciles through MapController.syncLayers (never mutated directly here).
  */
 export function undo(): void {
+  if (historyDelegate) {
+    if (!historyDelegate.canUndo()) return;
+    historyDelegate.undo();
+    boundStore().setState({ isDirty: true });
+    return;
+  }
   const temporal = boundStore().temporal.getState();
   if (temporal.pastStates.length === 0 && projectRestoreUndo) {
     const entry = projectRestoreUndo;
@@ -263,6 +766,8 @@ export function undo(): void {
       boundStore().getState().loadProject(entry.before, entry.beforePath, {
         rememberRecent: false,
         presenting: false,
+        // A snapshot of the store, whose basemap already passed the gate.
+        trustBasemap: true,
       });
       projectRestoreUndo = null;
       boundStore().setState({ isDirty: true });
@@ -278,12 +783,21 @@ export function undo(): void {
   if (temporal.pastStates.length === 0) return; // nothing to undo; stay clean
   cancelHistoryCoalesce(); // break any in-flight burst so the next edit records
   const previousBasemapStyleUrl = boundStore().getState().basemapStyleUrl;
+  const patches = hydrateTopHistoryEntry("pastStates", "inverse", boundStore().getState().layers);
+  if (patches === null) return;
   temporal.undo();
+  compactTopStackWithPatches("futureStates", patches);
   finishHistoryStep(previousBasemapStyleUrl);
 }
 
 /** Step the history forward one entry and mark the project dirty. */
 export function redo(): void {
+  if (historyDelegate) {
+    if (!historyDelegate.canRedo()) return;
+    historyDelegate.redo();
+    boundStore().setState({ isDirty: true });
+    return;
+  }
   const temporal = boundStore().temporal.getState();
   if (temporal.futureStates.length === 0 && projectRestoreRedo) {
     const entry = projectRestoreRedo;
@@ -292,6 +806,8 @@ export function redo(): void {
       boundStore().getState().loadProject(entry.after, entry.afterPath, {
         rememberRecent: false,
         presenting: false,
+        // A snapshot of the store, whose basemap already passed the gate.
+        trustBasemap: true,
       });
       projectRestoreRedo = null;
       boundStore().setState({ isDirty: true });
@@ -307,8 +823,73 @@ export function redo(): void {
   if (temporal.futureStates.length === 0) return; // nothing to redo; stay clean
   cancelHistoryCoalesce(); // break any in-flight burst so the next edit records
   const previousBasemapStyleUrl = boundStore().getState().basemapStyleUrl;
+  const patches = hydrateTopHistoryEntry("futureStates", "forward", boundStore().getState().layers);
+  if (patches === null) return;
   temporal.redo();
+  compactTopStackWithPatches("pastStates", patches);
   finishHistoryStep(previousBasemapStyleUrl);
+}
+
+/** Nesting depth for {@link withoutHistory} so inner calls never resume prematurely. */
+let withoutHistoryDepth = 0;
+
+/**
+ * Apply a store change that is not the user's (data loading in behind a
+ * project) without recording an undo step for it. The history stays as it
+ * was, so undo neither takes the change back out nor loses earlier steps.
+ *
+ * @param change - The store updates to apply.
+ */
+export function withoutHistory(change: () => void): void {
+  const isOutermost = withoutHistoryDepth === 0;
+  let beforeGeojsonById: Map<string, FeatureCollection> | null = null;
+  if (isOutermost) {
+    cancelHistoryCoalesce(); // a burst left open would record this change
+    beforeGeojsonById = new Map();
+    for (const layer of boundStore().getState().layers) {
+      if (layer.geojson) beforeGeojsonById.set(layer.id, layer.geojson);
+    }
+  }
+  withoutHistoryDepth += 1;
+  const temporal = boundStore().temporal.getState();
+  if (isOutermost) {
+    temporal.pause();
+  }
+  try {
+    change();
+  } finally {
+    try {
+      if (isOutermost && beforeGeojsonById) {
+        if (rehydrateBoundaryDeltasIfNeeded(beforeGeojsonById)) {
+          pruneHistoryBySize();
+        }
+      }
+    } finally {
+      withoutHistoryDepth -= 1;
+      if (withoutHistoryDepth === 0) {
+        temporal.resume();
+      }
+    }
+  }
+}
+
+/**
+ * Rewrite the basemap recorded in every undo/redo snapshot from `from` to `to`.
+ *
+ * Used when the user accepts a regional basemap a loaded project asked for:
+ * snapshots taken while the confirmation was open recorded the fallback, which
+ * is not a basemap anyone chose, so undo must not bring it back.
+ *
+ * @param from - The basemap style URL to replace (the fallback).
+ * @param to - The basemap style URL to record instead.
+ */
+export function replaceHistoryBasemap(from: string, to: string): void {
+  const temporal = boundStore().temporal;
+  const swap = (states: Partial<HistoryState>[]) =>
+    states.map((s) => (s.basemapStyleUrl === from ? { ...s, basemapStyleUrl: to } : s));
+  const { pastStates, futureStates } = temporal.getState();
+  if (pastStates.length === 0 && futureStates.length === 0) return;
+  temporal.setState({ pastStates: swap(pastStates), futureStates: swap(futureStates) });
 }
 
 /** Empty both the undo and redo stacks (e.g. on new/loaded project). */
@@ -320,4 +901,5 @@ export function clearHistory(): void {
     projectRestoreRedo = null;
     notifyProjectRestoreHistory();
   }
+  reclaimUnreferencedVectorDatasets();
 }

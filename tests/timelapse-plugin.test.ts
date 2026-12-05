@@ -14,10 +14,7 @@ import {
   NASA_GIBS_WELD_PROVIDER_ID,
   registerTimelapseProvider,
 } from "../packages/plugins/src/plugins/timelapse-providers";
-import type {
-  GeoLibreAppAPI,
-  GeoLibreFloatingPanelRegistration,
-} from "../packages/plugins/src/types";
+import type { GeoLibreAppAPI, GeoLibreRightPanelRegistration } from "../packages/plugins/src/types";
 
 /** A recording fake of the MapLibre surface the plugin touches. */
 function fakeMap() {
@@ -61,12 +58,12 @@ function fakeMap() {
 type FakeMap = ReturnType<typeof fakeMap>;
 
 function fakeApp(map: FakeMap): GeoLibreAppAPI & {
-  registered: GeoLibreFloatingPanelRegistration[];
+  registered: GeoLibreRightPanelRegistration[];
   opened: string[];
   unregistered: number;
   basemapCallbacks: Array<() => void>;
 } {
-  const registered: GeoLibreFloatingPanelRegistration[] = [];
+  const registered: GeoLibreRightPanelRegistration[] = [];
   const opened: string[] = [];
   const basemapCallbacks: Array<() => void> = [];
   const self = {
@@ -75,17 +72,17 @@ function fakeApp(map: FakeMap): GeoLibreAppAPI & {
     unregistered: 0,
     basemapCallbacks,
     getMap: () => map as unknown as MapLibreMap,
-    registerFloatingPanel: (panel: GeoLibreFloatingPanelRegistration) => {
+    registerRightPanel: (panel: GeoLibreRightPanelRegistration) => {
       registered.push(panel);
       return () => {
         self.unregistered += 1;
       };
     },
-    openFloatingPanel: (id: string) => {
+    openRightPanel: (id: string) => {
       opened.push(id);
       return true;
     },
-    closeFloatingPanel: () => {},
+    closeRightPanel: () => {},
     getActiveBasemap: () => "https://tiles.openfreemap.org/styles/liberty",
     onBasemapChange: (callback: () => void) => {
       basemapCallbacks.push(callback);
@@ -160,31 +157,18 @@ describe("maplibreTimelapsePlugin", () => {
     );
   });
 
-  it("registers and opens the floating panel", () => {
+  it("registers and opens the dockable panel", () => {
     const map = fakeMap();
     const app = fakeApp(map);
     plugin.activate(app);
 
     assert.equal(app.registered.length, 1);
     assert.equal(app.registered[0].id, TIMELAPSE_PANEL_ID);
-    assert.ok(app.registered[0].title.length > 0);
+    const title = app.registered[0].title;
+    assert.ok((typeof title === "function" ? title() : title).length > 0);
+    assert.equal(app.registered[0].dock, "replace-style");
     assert.equal(typeof app.registered[0].render, "function");
     assert.deepEqual(app.opened, [TIMELAPSE_PANEL_ID]);
-  });
-
-  it("re-registers the panel when its opening corner changes", () => {
-    const map = fakeMap();
-    const app = fakeApp(map);
-    plugin.activate(app);
-
-    plugin.setMapControlPosition?.(app, "top-right");
-
-    assert.equal(plugin.getMapControlPosition?.(), "top-right");
-    assert.equal(app.registered.length, 2);
-    assert.equal(app.registered[1].position, "top-right");
-    // The stack and store layer are untouched by a reposition.
-    assert.equal(map.layers.size, FRAME_COUNT);
-    assert.ok(storeLayer());
   });
 
   it("switchProvider rebuilds the stack and store layer for the new provider", async () => {
@@ -550,7 +534,7 @@ describe("maplibreTimelapsePlugin", () => {
     plugin.applyProjectState?.(app, { providerId: "slow-async", year: 2020 });
     const activation = plugin.activate(app);
     plugin.deactivate(app);
-    release?.();
+    (release as (() => void) | null)?.(); // assigned inside the provider callback
     assert.equal(await activation, false);
     assert.equal(getActiveTimelapseControl(), null);
     assert.equal(map.sources.size, 0);
@@ -575,5 +559,108 @@ describe("maplibreTimelapsePlugin", () => {
     assert.equal(state.secondsPerYear, 0.25);
     assert.equal(state.loop, true);
     assert.equal(control.isPlaying(), false);
+  });
+});
+
+/**
+ * A host on the Cesium globe (or ArcGIS): no style map, only the control
+ * facade, whose container hosts the year badge.
+ */
+function fakeGlobeApp(facadeKey: "getCesiumControlMap" | "getArcgisControlMap") {
+  const app = fakeApp(fakeMap());
+  const container = {
+    children: [] as unknown[],
+    appendChild(child: unknown) {
+      this.children.push(child);
+    },
+  };
+  const facade = { getContainer: () => container };
+  Object.assign(app, {
+    getMap: () => null,
+    [facadeKey]: () => facade as unknown as MapLibreMap,
+  });
+  return app;
+}
+
+describe("maplibreTimelapsePlugin without a style map", () => {
+  beforeEach(() => {
+    useAppStore.setState({ layers: [] });
+    plugin.applyProjectState?.(fakeApp(fakeMap()), null);
+  });
+
+  afterEach(() => {
+    if (getActiveTimelapseControl()) plugin.deactivate(fakeGlobeApp("getCesiumControlMap"));
+    useAppStore.setState({ layers: [] });
+  });
+
+  it("draws the active year as a plain raster store layer on the globe", () => {
+    plugin.activate(fakeGlobeApp("getCesiumControlMap"));
+    const control = getActiveTimelapseControl();
+    assert.ok(control);
+    assert.equal(control.storeDrawn, true);
+
+    const layer = storeLayer();
+    assert.ok(layer, "store layer exists");
+    assert.equal(layer.type, "raster");
+    assert.equal(layer.metadata.sourceKind, TIMELAPSE_SOURCE_KIND);
+    // No native stack: nothing for an ordering-only sync path to look after.
+    assert.equal(layer.metadata.customLayerType, undefined);
+    assert.equal(layer.metadata.nativeLayerIds, undefined);
+    const year = control.getState().year;
+    const tiles = layer.source.tiles as string[];
+    assert.equal(tiles.length, 1);
+    assert.ok(tiles[0].includes(`/s2cloudless-${year}_3857/`), tiles[0]);
+    assert.equal(layer.source.tileSize, 256);
+  });
+
+  it("swaps the store layer's tile template when the year changes", () => {
+    plugin.activate(fakeGlobeApp("getArcgisControlMap"));
+    const control = getActiveTimelapseControl();
+    assert.ok(control);
+    assert.equal(control.storeDrawn, true);
+
+    control.setFrameIndex(0);
+    assert.ok((storeLayer()?.source.tiles as string[])[0].includes("/s2cloudless-2018_3857/"));
+    control.setFrameIndex(3);
+    assert.ok((storeLayer()?.source.tiles as string[])[0].includes("/s2cloudless-2021_3857/"));
+    assert.equal(
+      useAppStore
+        .getState()
+        .layers.filter((item) => item.metadata.sourceKind === TIMELAPSE_SOURCE_KIND).length,
+      1,
+    );
+  });
+
+  it("keeps the store layer's visibility and opacity across a year change", () => {
+    plugin.activate(fakeGlobeApp("getCesiumControlMap"));
+    const control = getActiveTimelapseControl();
+    assert.ok(control);
+    useAppStore.getState().updateLayer(STORE_LAYER_ID, { opacity: 0.4 });
+    control.setFrameIndex(1);
+    assert.equal(storeLayer()?.opacity, 0.4);
+    assert.equal(storeLayer()?.visible, true);
+  });
+
+  it("switches provider through the store layer", async () => {
+    plugin.activate(fakeGlobeApp("getCesiumControlMap"));
+    const control = getActiveTimelapseControl();
+    assert.ok(control);
+
+    await control.switchProvider(NASA_GIBS_WELD_PROVIDER_ID);
+
+    const layers = useAppStore
+      .getState()
+      .layers.filter((item) => item.metadata.sourceKind === TIMELAPSE_SOURCE_KIND);
+    assert.equal(layers.length, 1);
+    assert.equal(layers[0].id, timelapseStoreLayerId(NASA_GIBS_WELD_PROVIDER_ID));
+    assert.ok((layers[0].source.tiles as string[])[0].includes("/1983-12-01/"));
+  });
+
+  it("removes the store layer on deactivate", () => {
+    const app = fakeGlobeApp("getCesiumControlMap");
+    plugin.activate(app);
+    assert.ok(storeLayer());
+    plugin.deactivate(app);
+    assert.equal(storeLayer(), undefined);
   });
 });

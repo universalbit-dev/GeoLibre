@@ -121,6 +121,42 @@ describe("buildWmsLayer", () => {
     assert.equal((layer.metadata as Record<string, unknown>).service, "wms");
   });
 
+  it("does not send a pasted capabilities outputFormat with GetMap tiles (#3010)", () => {
+    const layer = buildWmsLayer({
+      name: "VOGIS",
+      endpoint:
+        "https://vogis.cnv.at/geoserver/vogis/fwp_flaeche/ows?service=WMS&version=1.3.0&request=GetCapabilities&outputFormat=application/xml",
+      layers: "fwp_flaeche",
+      styles: "",
+      format: "image/png",
+      transparent: true,
+      tileSize: "256",
+      version: "1.3.0",
+    });
+    const source = layer.source as Record<string, unknown>;
+    assert.equal(source.url, "https://vogis.cnv.at/geoserver/vogis/fwp_flaeche/ows");
+    const tileUrl = (source.tiles as string[])[0];
+    assert.doesNotMatch(tileUrl, /outputformat/i);
+    assert.match(tileUrl, /FORMAT=image%2Fpng/);
+  });
+
+  it("marks the layer not queryable only when asked (#2887)", () => {
+    const params = {
+      name: "WMS",
+      endpoint: "https://example.com/wms",
+      layers: "buildings",
+      styles: "",
+      format: "image/png",
+      transparent: true,
+      tileSize: "256",
+      version: "1.3.0",
+    };
+    const off = buildWmsLayer({ ...params, queryable: false }).source as Record<string, unknown>;
+    assert.equal(off.queryable, false);
+    const unset = buildWmsLayer(params).source as Record<string, unknown>;
+    assert.equal("queryable" in unset, false);
+  });
+
   it("attaches the GEBCO attribution for a GEBCO endpoint", () => {
     const layer = buildWmsLayer({
       name: "GEBCO",
@@ -183,8 +219,8 @@ describe("buildWfsGeoJsonLayer", () => {
     const data: FeatureCollection = {
       type: "FeatureCollection",
       features: [
-        { type: "Feature", geometry: null, properties: {} },
-        { type: "Feature", geometry: null, properties: {} },
+        { type: "Feature", geometry: { type: "Point", coordinates: [0, 0] }, properties: {} },
+        { type: "Feature", geometry: { type: "Point", coordinates: [0, 0] }, properties: {} },
       ],
     };
     const layer = buildWfsGeoJsonLayer({
@@ -221,7 +257,9 @@ describe("buildWfsGeoJsonLayer", () => {
   it("reserves a different palette color for a pending batch sibling", () => {
     const data: FeatureCollection = {
       type: "FeatureCollection",
-      features: [{ type: "Feature", geometry: null, properties: {} }],
+      features: [
+        { type: "Feature", geometry: { type: "Point", coordinates: [0, 0] }, properties: {} },
+      ],
     };
     const params = {
       name: "First",
@@ -341,6 +379,7 @@ describe("field mappers", () => {
         pageSize: undefined,
         maxFeatures: undefined,
         sublayers: undefined,
+        splitSublayers: false,
         renderingRule: undefined,
       },
     );
@@ -358,12 +397,14 @@ describe("field mappers", () => {
         sourceType: "url",
         url: "https://e/arcgis/rest/services/Boundaries/MapServer",
         sublayers: " 2,5 ",
+        splitSublayers: true,
       }),
     );
     // A saved map service must come back as one: coercing an unknown layer type
     // to "feature" would silently load the wrong thing from the Browser panel.
     assert.equal(options.layerType, "map-service");
     assert.equal(options.sublayers, "2,5");
+    assert.equal(options.splitSublayers, true);
   });
 
   it("round-trips a saved image service, keeping its rendering rule", () => {

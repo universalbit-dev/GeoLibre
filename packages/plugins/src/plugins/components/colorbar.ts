@@ -6,10 +6,12 @@ import type { GeoLibreAppAPI, GeoLibreMapControlPosition } from "../../types";
 import { type ColorbarGuiControlConstructor, getComponentsConstructors } from "./constructors";
 import {
   type ComponentColorbarGuiState,
+  normalizeColorbarState,
   type RestorableColorbarGuiControl,
   restoreGuiControlState,
 } from "./gui-state";
 import { constrainGuiPanelToViewport } from "./shared";
+import { GEOLIBRE_GUI_OUTPUT_STYLE } from "./gui-output-style";
 
 const colorbarControlPosition: GeoLibreMapControlPosition = "top-left";
 
@@ -47,6 +49,58 @@ export async function restoreColorbarPanel(
     else control.hide();
     setColorbarPanelVisible(state.visible);
   }, 0);
+}
+
+/** A colorbar another plugin asks the Colorbar control to show. */
+export interface ColorbarRequest {
+  /** A named colormap of the control, or the colors of a custom ramp (low to high). */
+  colormap: string | string[];
+  /** Value at the low end of the ramp. */
+  vmin: number;
+  /** Value at the high end of the ramp. */
+  vmax: number;
+  /** Caption, typically the layer or index name. */
+  label: string;
+  /** Units shown after the tick values. */
+  units?: string;
+}
+
+/**
+ * Adds a colorbar to the map through the Controls → Colorbar panel, opening
+ * the panel when it is closed and keeping the colorbars already on it.
+ *
+ * A colorbar with the same label replaces the earlier one, so restyling a layer
+ * and asking again updates its colorbar instead of stacking duplicates.
+ *
+ * @param app - The GeoLibre app API.
+ * @param request - The ramp, its value range, and its caption.
+ */
+export async function showColorbar(app: GeoLibreAppAPI, request: ColorbarRequest): Promise<void> {
+  // The control keeps its colorbars while its panel is hidden, so read them
+  // whenever it exists; a torn-down control has none to keep.
+  const current = normalizeColorbarState(colorbarControl?.getState());
+  const custom = Array.isArray(request.colormap);
+  const entry = {
+    mode: custom ? ("custom" as const) : ("named" as const),
+    ...(custom
+      ? { customColors: (request.colormap as string[]).join(", ") }
+      : { colormap: request.colormap as string }),
+    vmin: request.vmin,
+    vmax: request.vmax,
+    label: request.label,
+    units: request.units ?? "",
+    orientation: "horizontal" as const,
+  };
+  const kept = (current?.colorbars ?? []).filter((colorbar) => colorbar.label !== request.label);
+  const state = normalizeColorbarState({
+    ...current,
+    ...entry,
+    colorbars: [...kept, entry],
+    selectedColorbarIndex: kept.length,
+    visible: true,
+    collapsed: true,
+  });
+  if (state) await restoreColorbarPanel(app, state);
 }
 
 export function openColorbarPanel(app: GeoLibreAppAPI): void {
@@ -94,11 +148,17 @@ function createColorbarControl(
   ColorbarGuiControlClass: ColorbarGuiControlConstructor,
 ): ColorbarGuiControl {
   const control = new ColorbarGuiControlClass(COLORBAR_OPTIONS);
+  themeColorbarControlOutputs(control);
   control.on("expand", () => {
     constrainGuiPanelToViewport(".geolibre-colorbar-control .colorbar-gui-panel");
     setColorbarPanelVisible(true);
   });
   return control;
+}
+
+/** Apply theme defaults only to outputs managed by this GUI, including grid children. */
+export function themeColorbarControlOutputs(control: ColorbarGuiControl): void {
+  control.setOutputStyle(GEOLIBRE_GUI_OUTPUT_STYLE);
 }
 
 export function teardownColorbarControl(app: GeoLibreAppAPI): void {

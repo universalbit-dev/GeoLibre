@@ -1,6 +1,9 @@
 import { useAppStore } from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
+import i18next from "i18next";
 import { useEffect, useRef } from "react";
+
+import { notify } from "../lib/notify";
 
 import { createScriptingHandlers } from "../lib/scripting/scriptingApi";
 import { isScriptableMapControl, isScriptablePanel } from "../lib/scripting/ui-controls";
@@ -35,12 +38,30 @@ export function useProjectInteractionRestore(
     const controls = useAppStore.getState().projectInteraction?.controls;
     if (!controls) return;
     const handlers = createScriptingHandlers({ getController: () => mapControllerRef.current });
-    for (const [control, visible] of Object.entries(controls)) {
+    const report = (control: string, error: unknown) => {
+      console.warn(`[GeoLibre] could not apply the project's "${control}" control`, error);
+      notify.warning(i18next.t("notifications.projectControlFailed", { control }), {
+        dedupeKey: `project-control:${control}`,
+      });
+    };
+    for (const [control, setting] of Object.entries(controls)) {
       if (!isScriptablePanel(control) && !isScriptableMapControl(control)) continue;
+      // `{ visible, ...options }` carries the control's options (issue #3241).
+      // Only Measure and Minimap take any; other controls ignore them, so a
+      // stray option cannot stop the control itself from being applied.
+      const visible = typeof setting === "boolean" ? setting : setting.visible;
+      const params: Record<string, unknown> = { control, visible };
+      if (typeof setting !== "boolean" && (control === "measure" || control === "minimap")) {
+        const { visible: _visible, ...options } = setting;
+        if (Object.keys(options).length > 0) params.options = options;
+      }
       try {
-        void handlers.setControlVisible({ control, visible });
+        // The handler is async, so its failure is a rejection, not a throw.
+        void Promise.resolve(handlers.setControlVisible(params)).catch((error: unknown) =>
+          report(control, error),
+        );
       } catch (error) {
-        console.warn(`[GeoLibre] could not apply the project's "${control}" control`, error);
+        report(control, error);
       }
     }
   }, [mapControllerRef, mapReadyGeneration, projectGeneration]);

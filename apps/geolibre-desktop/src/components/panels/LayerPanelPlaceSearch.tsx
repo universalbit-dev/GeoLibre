@@ -10,17 +10,33 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import {
+  arcgisLocatorRequiresStructuredInput,
+  arcgisLocatorStructuredFields,
   type GeocodeMatch,
+  type GeocodeSuggestion,
+  type GeocoderConfig,
   geocodeForward,
+  geocodeSuggest,
   geocoderMinIntervalMs,
+  geocoderSupportsSuggest,
   resolveGeocoderConfig,
   useAppStore,
   useLayersWhen,
 } from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
 import { Input } from "@geolibre/ui";
-import { Hexagon, Loader2, LocateFixed, MapPin, Search, Table2, X } from "lucide-react";
+import {
+  Hexagon,
+  Loader2,
+  LocateFixed,
+  MapPin,
+  Search,
+  SlidersHorizontal,
+  Table2,
+  X,
+} from "lucide-react";
 import { formatLatLon, parseLatLon } from "../../lib/coordinates";
+import { parseGridReference } from "../../lib/grid-reference";
 import { type H3CellMatch, parseH3Cell } from "../../lib/h3-search";
 import {
   type FeatureSearchGroup,
@@ -30,6 +46,8 @@ import {
   type OwnedSelection,
   searchLayerFeatures,
 } from "../../lib/feature-search";
+import { flyToGeocodeMatch, selectFeatureMatch } from "../../lib/search-actions";
+import { StructuredLocatorSearchPopover } from "./StructuredLocatorSearchPopover";
 
 interface LayerPanelPlaceSearchProps {
   mapControllerRef: RefObject<MapEngine | null>;
@@ -62,6 +80,12 @@ type SearchStatus = "idle" | "loading" | "error" | "empty";
  */
 type SearchRow =
   | { kind: "place"; match: GeocodeMatch }
+  | {
+      kind: "suggestion";
+      suggestion: GeocodeSuggestion;
+      /** The geocoder that suggested it, which must also resolve it. */
+      config: GeocoderConfig;
+    }
   | { kind: "coordinate"; match: GeocodeMatch }
   | { kind: "h3"; match: GeocodeMatch; cell: H3CellMatch }
   | { kind: "feature"; match: FeatureSearchMatch };
@@ -79,10 +103,11 @@ type SearchRow =
  *   and the matches are listed below the data groups; selecting one flies the
  *   map to the place and drops a marker.
  *
- * Two query forms bypass the geocoder entirely and resolve locally: a lat/lon
- * coordinate (see `coordinates.ts`) and an H3 cell index in either spelling
- * (see `h3-search.ts`), the latter fitting the view to the cell and outlining
- * it on the map.
+ * Three query forms bypass the geocoder entirely and resolve locally: a lat/lon
+ * coordinate (see `coordinates.ts`), an MGRS/USNG or UTM grid reference (see
+ * `grid-reference.ts`), and an H3 cell index in either spelling (see
+ * `h3-search.ts`), the latter fitting the view to the cell and outlining it on
+ * the map.
  */
 export function LayerPanelPlaceSearch({
   mapControllerRef,
@@ -101,10 +126,13 @@ export function LayerPanelPlaceSearch({
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<SearchStatus>("idle");
   const [activeIndex, setActiveIndex] = useState(-1);
+  const [structuredOpen, setStructuredOpen] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const searchDisposeRef = useRef<(() => void) | null>(null);
   const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const structuredToggleRef = useRef<HTMLButtonElement>(null);
   // `open` read by the local scan's gate. It is a ref rather than a dependency
   // because the scan is also what opens the dropdown: as a dependency, the
   // first match would re-run the effect and schedule a second, identical scan.
@@ -122,20 +150,36 @@ export function LayerPanelPlaceSearch({
   // longer be the one it made.
   const ownedSelection = useRef<OwnedSelection | null>(null);
 
+  const geocoderConfig = useMemo(() => resolveGeocoderConfig(geocodingPrefs), [geocodingPrefs]);
+  const activeLocator =
+    geocoderConfig.providerId === "arcgis-locator" ? geocoderConfig.locator : undefined;
+  const structuredFields = useMemo(
+    () => arcgisLocatorStructuredFields(activeLocator),
+    [activeLocator],
+  );
+  const requiresStructured =
+    geocoderConfig.providerId === "arcgis-locator" &&
+    arcgisLocatorRequiresStructuredInput(activeLocator);
+  const structuredFieldsKey = `${activeLocator?.id ?? ""}:${structuredFields.join(",")}`;
+
   // Honor the provider's request-spacing policy: the public Nominatim host
   // requires >=1.1s between requests, so the debounce never drops below that
   // for throttled endpoints (keyed/self-hosted endpoints keep the fast UI
   // default). resolveGeocoderConfig is cheap and pure, so memoizing on prefs
   // keeps this off the typing hot path.
-  const debounceMs = useMemo(() => {
-    const endpoint = resolveGeocoderConfig(geocodingPrefs).forwardEndpoint;
-    return Math.max(DEBOUNCE_MS, geocoderMinIntervalMs(endpoint));
-  }, [geocodingPrefs]);
+  const debounceMs = useMemo(
+    () => Math.max(DEBOUNCE_MS, geocoderMinIntervalMs(geocoderConfig.forwardEndpoint)),
+    [geocoderConfig.forwardEndpoint],
+  );
 
   const clearSearchResult = useCallback(() => {
     searchDisposeRef.current?.();
     searchDisposeRef.current = null;
   }, []);
+
+  useEffect(() => {
+    setStructuredOpen(false);
+  }, [structuredFieldsKey]);
 
   useEffect(() => {
     return () => {
@@ -154,14 +198,26 @@ export function LayerPanelPlaceSearch({
       setOpen(true);
       try {
         const config = resolveGeocoderConfig(geocodingPrefs);
-        const matches = await geocodeForward(text, {
-          signal: controller.signal,
-          config,
-          limit: MAX_RESULTS,
-        });
+        // A locator that suggests answers partial text cheaply; a suggestion is
+        // resolved to a location only when it is picked (see handleSelect).
+        const rows: SearchRow[] = geocoderSupportsSuggest(config)
+          ? (
+              await geocodeSuggest(text, {
+                signal: controller.signal,
+                config,
+                limit: MAX_RESULTS,
+              })
+            ).map((suggestion) => ({ kind: "suggestion", suggestion, config }))
+          : (
+              await geocodeForward(text, {
+                signal: controller.signal,
+                config,
+                limit: MAX_RESULTS,
+              })
+            ).map((match) => ({ kind: "place", match }));
         if (controller.signal.aborted) return;
-        setPlaceRows(matches.map((match) => ({ kind: "place", match })));
-        setStatus(matches.length ? "idle" : "empty");
+        setPlaceRows(rows);
+        setStatus(rows.length ? "idle" : "empty");
       } catch {
         if (controller.signal.aborted) return;
         setPlaceRows([]);
@@ -238,6 +294,28 @@ export function LayerPanelPlaceSearch({
       setOpen(true);
       return;
     }
+    // Grid-reference short-circuit: MGRS/USNG (`18SUJ2337106519`,
+    // `18S UJ 23371 06519`) or UTM (`18N 323394 4307395`) resolves locally to
+    // the referenced point, like a lat/lon below. Checked first because a UTM
+    // zone letter would otherwise read as a hemisphere to the lat/lon parser.
+    const grid = parseGridReference(trimmed);
+    if (grid) {
+      abortRef.current?.abort();
+      setPlaceRows([
+        {
+          kind: "coordinate",
+          match: {
+            lat: grid.lat,
+            lon: grid.lon,
+            displayName: `${grid.label} (${formatLatLon({ lat: grid.lat, lon: grid.lon })})`,
+            score: null,
+          },
+        },
+      ]);
+      setStatus("idle");
+      setOpen(true);
+      return;
+    }
     // Coordinate short-circuit: a query that parses as lat/lon (DD, DMS, or DDM)
     // becomes a direct "go to coordinate" jump, resolved instantly with no
     // geocoder round-trip so the exact point (not the nearest named place) is
@@ -255,6 +333,16 @@ export function LayerPanelPlaceSearch({
       setOpen(true);
       return;
     }
+    // A multi-field-only organization locator has no single-line field to
+    // search with a plain string; surface the structured form prompt instead
+    // of sending a request to an unpublished SingleLine parameter.
+    if (requiresStructured) {
+      abortRef.current?.abort();
+      setPlaceRows([]);
+      setStatus("idle");
+      if (document.activeElement === inputRef.current) setOpen(true);
+      return;
+    }
     // Enter the loading state now rather than when the timer fires. The local
     // scan can open the dropdown within FEATURE_DEBOUNCE_MS, long before the
     // geocoder's own (>=500ms) debounce, and until then the places half would
@@ -269,16 +357,22 @@ export function LayerPanelPlaceSearch({
       void runSearch(trimmed);
     }, debounceMs);
     return () => clearTimeout(handle);
-  }, [query, debounceMs, runSearch]);
+  }, [query, debounceMs, runSearch, requiresStructured]);
 
   // The place half is a plain list only when the geocoder is idle; otherwise it
   // renders its own status line, which never hides the data groups above it.
   const showPlaceRows = status === "idle" && placeRows.length > 0;
+  const showStructuredPrompt =
+    requiresStructured &&
+    query.trim().length >= MIN_QUERY_LENGTH &&
+    !showPlaceRows &&
+    status === "idle";
   // The heading labels the places half, so it appears only when that half has
   // something under it — a list, a spinner, or a message. Keeping it tied to
   // what renders rather than to the two minimum-length constants agreeing means
   // a query short enough for one half but not the other cannot strand it.
-  const showPlaceHeading = featureGroups.length > 0 && (showPlaceRows || status !== "idle");
+  const showPlaceHeading =
+    featureGroups.length > 0 && (showPlaceRows || status !== "idle" || showStructuredPrompt);
 
   /**
    * Every selectable row, data groups first, in the order they render. Place
@@ -314,6 +408,36 @@ export function LayerPanelPlaceSearch({
 
   const handleSelect = useCallback(
     (row: SearchRow) => {
+      if (row.kind === "suggestion") {
+        // Resolve the picked suggestion to its location, then show it as a
+        // place. The box settles on the suggestion right away; a lookup that
+        // fails or finds nothing reopens the dropdown to say so.
+        // settle() aborts the search in flight, so it cannot land after this.
+        settle(row.suggestion.text);
+        const controller = new AbortController();
+        abortRef.current = controller;
+        geocodeForward(row.suggestion.text, {
+          signal: controller.signal,
+          config: row.config,
+          magicKey: row.suggestion.magicKey,
+          limit: 1,
+        }).then(
+          (matches) => {
+            if (controller.signal.aborted) return;
+            if (matches[0]) handleSelectRef.current({ kind: "place", match: matches[0] });
+            else {
+              setStatus("empty");
+              setOpen(true);
+            }
+          },
+          () => {
+            if (controller.signal.aborted) return;
+            setStatus("error");
+            setOpen(true);
+          },
+        );
+        return;
+      }
       const engine = mapControllerRef.current;
       // Drop the previous marker and cell outline unconditionally so neither is
       // ever orphaned when the map is briefly unavailable (mount/teardown/
@@ -332,23 +456,14 @@ export function LayerPanelPlaceSearch({
       }
 
       if (row.kind === "feature") {
-        // Reuse the attribute table's path: make the feature the live selection
-        // on its layer, then let the shared highlight overlay frame it. The
-        // explicit fit is what the row promises ("fly to it"), regardless of the
-        // "zoom to selected feature" preference the map effect honors.
-        const store = useAppStore.getState();
-        // The row comes from a debounced scan, so the layer can have been
-        // removed since. Bail rather than point `selectedLayerId` at an id that
-        // no longer resolves — `removeLayer` is careful to null that out.
-        const layer = store.layers.find((item) => item.id === row.match.layerId);
-        if (layer) {
-          store.selectLayer(row.match.layerId);
-          store.selectFeature(row.match.featureId);
+        // Reuse the attribute table's path (`selectFeatureMatch`). The row comes
+        // from a debounced scan, so its layer can have been removed since; then
+        // nothing is selected and the box owns no selection.
+        if (selectFeatureMatch(mapControllerRef.current, row.match)) {
           ownedSelection.current = {
             layerId: row.match.layerId,
             featureId: row.match.featureId,
           };
-          mapControllerRef.current?.highlightFeature(layer, row.match.featureId, { fit: true });
         }
         settle(row.match.value);
         return;
@@ -374,21 +489,22 @@ export function LayerPanelPlaceSearch({
             type: "Point",
             coordinates: center,
           });
-          if (engine.kind === "cesium") {
-            // Preserve the globe's existing instant placement. Its animated
-            // camera path differs in flat scene modes; search previously used
-            // the store's applyView path rather than a flight there.
-            const store = useAppStore.getState();
-            store.setMapView({ center, zoom: Math.max(store.mapView.zoom, 12) });
-          } else {
-            engine.flyTo({ center, zoom: Math.max(engine.readView().zoom, 12) });
-          }
+          // Frame the place's own extent when the geocoder reports one, so a
+          // state or a country is seen whole and an address lands at street
+          // level; only a result without one flies to a fixed zoom.
+          flyToGeocodeMatch(engine, row.match);
         }
       }
       settle(row.match.displayName);
     },
     [clearSearchResult, mapControllerRef, settle],
   );
+  // The resolved suggestion re-enters the latest handler, not the one captured
+  // when the lookup started.
+  const handleSelectRef = useRef(handleSelect);
+  useEffect(() => {
+    handleSelectRef.current = handleSelect;
+  }, [handleSelect]);
 
   const handleClear = useCallback(() => {
     abortRef.current?.abort();
@@ -445,7 +561,9 @@ export function LayerPanelPlaceSearch({
       ) : (
         <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
       )}
-      {row.kind === "feature" ? (
+      {row.kind === "suggestion" ? (
+        <span className="line-clamp-2">{row.suggestion.text}</span>
+      ) : row.kind === "feature" ? (
         <span className="min-w-0 flex-1">
           <span className="line-clamp-2 block">{row.match.value}</span>
           <span className="block truncate text-[10px] text-muted-foreground">
@@ -479,10 +597,29 @@ export function LayerPanelPlaceSearch({
   /** Row index of the first place row: every feature row precedes them. */
   const placeOffset = rows.length - placeRows.length;
 
+  const scheduleClose = useCallback((relatedTarget: EventTarget | null) => {
+    if (containerRef.current?.contains(relatedTarget as Node | null)) return;
+    if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
+    blurTimerRef.current = setTimeout(() => setOpen(false), 150);
+  }, []);
+
   return (
-    <div className="relative p-2">
-      {open ? (
-        <div className="absolute bottom-full left-2 right-2 z-20 mb-1 overflow-hidden rounded-md border bg-popover text-popover-foreground shadow-md">
+    <div ref={containerRef} className="relative p-2">
+      {structuredOpen && structuredFields.length > 0 ? (
+        <StructuredLocatorSearchPopover
+          locatorName={activeLocator?.name || activeLocator?.url || ""}
+          fields={structuredFields}
+          config={geocoderConfig}
+          maxResults={MAX_RESULTS}
+          toggleRef={structuredToggleRef}
+          onSelectMatch={(match) => handleSelect({ kind: "place", match })}
+          onClose={() => {
+            setStructuredOpen(false);
+            structuredToggleRef.current?.focus();
+          }}
+        />
+      ) : open ? (
+        <div className="absolute bottom-full start-2 end-2 z-20 mb-1 overflow-hidden rounded-md border bg-popover text-popover-foreground shadow-md">
           <div
             id={resultsId}
             role="listbox"
@@ -526,6 +663,25 @@ export function LayerPanelPlaceSearch({
               <div className="px-3 py-2 text-xs text-muted-foreground">
                 {t("layers.searchPlacesNoResults")}
               </div>
+            ) : showStructuredPrompt ? (
+              <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs text-muted-foreground">
+                <span>{t("layers.searchStructuredNotice")}</span>
+                <button
+                  type="button"
+                  className="shrink-0 font-medium text-primary hover:underline"
+                  onFocus={() => {
+                    if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
+                  }}
+                  onBlur={(event) => scheduleClose(event.relatedTarget)}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => {
+                    setOpen(false);
+                    setStructuredOpen(true);
+                  }}
+                >
+                  {t("layers.searchStructuredOpen")}
+                </button>
+              </div>
             ) : showPlaceRows ? (
               <div className="py-1">
                 {placeRows.map((row, offset) => renderRow(row, placeOffset + offset))}
@@ -549,7 +705,7 @@ export function LayerPanelPlaceSearch({
           value={query}
           placeholder={t("layers.searchPlacesPlaceholder")}
           aria-label={t("layers.searchPlaces")}
-          className="h-8 ps-7 pe-7 text-xs"
+          className={`h-8 ps-7 text-xs ${structuredFields.length > 0 && query ? "pe-12" : "pe-7"}`}
           onChange={(event) => {
             // The user editing the text is what ends a selection's hold on the
             // input, wherever the effects happen to run in the commit.
@@ -557,14 +713,10 @@ export function LayerPanelPlaceSearch({
             setQuery(event.target.value);
           }}
           onFocus={() => {
-            if (hasRows || status !== "idle") setOpen(true);
-          }}
-          onBlur={() => {
-            // Defer so a click/mousedown on a result still resolves first.
-            // Clear any pending timer so rapid focus/blur cycles don't leak.
             if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
-            blurTimerRef.current = setTimeout(() => setOpen(false), 150);
+            if (hasRows || status !== "idle" || showStructuredPrompt) setOpen(true);
           }}
+          onBlur={(event) => scheduleClose(event.relatedTarget)}
           onKeyDown={(event) => {
             if (event.key === "ArrowDown" && hasRows) {
               event.preventDefault();
@@ -582,17 +734,37 @@ export function LayerPanelPlaceSearch({
             }
           }}
         />
-        {query ? (
-          <button
-            type="button"
-            className="absolute end-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
-            aria-label={t("layers.searchPlacesClear")}
-            title={t("layers.searchPlacesClear")}
-            onClick={handleClear}
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        ) : null}
+        <div className="absolute end-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5">
+          {query ? (
+            <button
+              type="button"
+              className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+              aria-label={t("layers.searchPlacesClear")}
+              title={t("layers.searchPlacesClear")}
+              onClick={handleClear}
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          ) : null}
+          {structuredFields.length > 0 ? (
+            <button
+              ref={structuredToggleRef}
+              type="button"
+              className={`rounded p-0.5 hover:bg-muted hover:text-foreground ${
+                structuredOpen ? "bg-muted text-foreground" : "text-muted-foreground"
+              }`}
+              aria-label={t("layers.searchStructuredToggle")}
+              aria-expanded={structuredOpen}
+              title={t("layers.searchStructuredToggle")}
+              onClick={() => {
+                setOpen(false);
+                setStructuredOpen((prev) => !prev);
+              }}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+            </button>
+          ) : null}
+        </div>
       </div>
     </div>
   );

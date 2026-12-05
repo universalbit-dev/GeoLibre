@@ -19,10 +19,14 @@ export type KindI18nKey =
   | "wfs"
   | "wmts"
   | "ogcFeatures"
+  | "ogcCoverages"
   | "ogcVectorTiles"
   | "gpx"
+  | "geopdf"
   | "landxml"
+  | "indoorgml"
   | "georss"
+  | "geoBoundaries"
   | "delimitedText"
   | "cad"
   | "gdb"
@@ -31,6 +35,7 @@ export type KindI18nKey =
   | "polyline"
   | "arcgis"
   | "postgres"
+  | "mssql"
   | "iceberg"
   | "deckglViz"
   | "video"
@@ -54,10 +59,14 @@ export const KIND_I18N_KEY: Record<
   wfs: "wfs",
   wmts: "wmts",
   "ogc-features": "ogcFeatures",
+  "ogc-coverages": "ogcCoverages",
   "ogc-vector-tiles": "ogcVectorTiles",
   gpx: "gpx",
+  geopdf: "geopdf",
   landxml: "landxml",
+  indoorgml: "indoorgml",
   georss: "georss",
+  geoboundaries: "geoBoundaries",
   "delimited-text": "delimitedText",
   cad: "cad",
   gdb: "gdb",
@@ -66,6 +75,7 @@ export const KIND_I18N_KEY: Record<
   polyline: "polyline",
   arcgis: "arcgis",
   postgres: "postgres",
+  mssql: "mssql",
   iceberg: "iceberg",
   "deckgl-viz": "deckglViz",
   video: "video",
@@ -85,6 +95,9 @@ export const DEFAULT_WMS_LAYERS = "USGSNAIPImagery:FalseColorComposite";
 // attribution and must not be used for navigation. See gebco.net/data-products.
 export const GEBCO_WMS_ENDPOINT = "https://wms.gebco.net/mapserv";
 export const GEBCO_WMS_LAYERS = "GEBCO_LATEST";
+/** USGS MRLC NLCD 2021 land cover (CONUS); its capabilities advertise a legend. */
+export const NLCD_WMS_ENDPOINT = "https://www.mrlc.gov/geoserver/mrlc_display/wms";
+export const NLCD_WMS_LAYERS = "NLCD_2021_Land_Cover_L48";
 // GEBCO's license requires its imagery credit the source. `attributionForTileUrl`
 // (helpers) attaches this to any GEBCO WMS layer, however it was added (the sample
 // below or a hand-pasted wms.gebco.net URL).
@@ -146,6 +159,24 @@ export const LANDXML_SAMPLES: readonly {
     crs: "EPSG:27700",
   },
 ];
+/**
+ * IndoorGML samples (issue #3341). FJK-Haus is STEMLab's IndoorGML 1.0.3 model
+ * of the KIT FZK-Haus (MIT licence), in UTM zone 32N with no `srsName`, so the
+ * CRS is given here.
+ */
+export const INDOORGML_SAMPLES: readonly {
+  label: string;
+  name: string;
+  url: string;
+  crs: string;
+}[] = [
+  {
+    label: "FJK-Haus (IndoorGML 1.0, UTM 32N)",
+    name: "FJK-Haus",
+    url: "https://data.source.coop/giswqs/opengeos/FJK-Haus_IndoorGML.gml",
+    crs: "EPSG:25832",
+  },
+];
 // USGS "Magnitude 2.5+ Earthquakes, Past Day" Atom feed (Simple georss:point).
 export const DEFAULT_GEORSS_URL =
   "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_day.atom";
@@ -181,6 +212,8 @@ export const DEFAULT_ARCGIS_URLS: Record<ArcGISLayerType, string> = {
 };
 // Keep in sync with GPX_PROXY_PATH in vite.config.ts (the dev proxy binds it there).
 export const GPX_PROXY_PATH = "/__geolibre_gpx_proxy";
+// Keep in sync with the dedicated content-negotiating route in vite.config.ts.
+export const OGC_COVERAGE_PROXY_PATH = "/__geolibre_coverage_proxy";
 // Keep in sync with WMS_PROXY_PATH in vite.config.ts (the dev proxy binds it
 // there). Used to fetch a WMS GetCapabilities document without tripping CORS.
 export const WMS_PROXY_PATH = "/__geolibre_wms_proxy";
@@ -196,6 +229,8 @@ export const WFS_PROXY_PATH = "/__geolibre_wfs_proxy";
 // service-library.ts). Bumping the key would orphan a user's saved services.
 export const SERVICE_LIBRARY_STORAGE_KEY = "geolibre.serviceLibrary";
 export const MAX_SAVED_SERVICES = 200;
+// Ids of built-in presets the user deleted from the service library.
+export const HIDDEN_BUILTIN_SERVICES_STORAGE_KEY = "geolibre.serviceLibrary.hiddenBuiltins";
 // Last File Geodatabase (and feature class) added through the GDB source, so
 // reopening the panel restores the selection instead of starting blank.
 export const LAST_GEODATABASE_STORAGE_KEY = "geolibre.lastGeodatabase";
@@ -306,7 +341,7 @@ export interface ZarrSample {
 export const ZARR_GLOBE_SAMPLES: readonly ZarrSample[] = [
   {
     label: "Sea surface temperature, monthly 1981-2023 (NOAA OISST)",
-    url: "https://data.source.coop/giswqs/opengeos/noaa-oisst-v2-monthly.zarr",
+    url: "https://data.source.coop/opengeos/data/zarr/noaa-oisst-v2-monthly.zarr",
     variable: "sst",
     clim: [-2, 32],
     colormap: "turbo",

@@ -14,7 +14,9 @@ import {
   LAYER_OPACITY_FOR_BLEND,
   blendModeForNativeLayer,
   blendSpecFor,
+  installLayerBlendModes,
   isBlending,
+  layerBlendModesSupported,
   blendModeSignature,
   resetLayerBlendModes,
   syncLayerBlendModes,
@@ -22,6 +24,7 @@ import {
   type BlendSpec,
 } from "../packages/map/src/layer-blend-modes";
 import { fillPaint, linePaint } from "../packages/map/src/style-mapper";
+import type * as maplibregl from "maplibre-gl";
 
 /**
  * Distinguishable stand-ins for the WebGL enums, so a spec assertion names the
@@ -400,6 +403,103 @@ describe("electing MapLibre's layer-opacity composite", () => {
   });
 });
 
+/** A dirty-tracked GL state wrapper, recording every value it was set to. */
+function stateValue<T>(initial: T) {
+  return {
+    current: initial,
+    history: [] as T[],
+    set(value: T) {
+      this.current = value;
+      this.history.push(value);
+    },
+  };
+}
+
+/**
+ * A painter shaped like maplibre-gl 6.14's: `useProgram` lives on a per-frame
+ * render context passed as `renderLayer`'s last argument, not on the painter.
+ * Each fill draw feeds the scratch framebuffer once, then composites it with
+ * the `layerComposite` program, the same as `drawLayerComposite` (or
+ * `compositeProgram`, to mimic the `layerOpacity` name before maplibre-gl 6.18).
+ */
+function frameContextPainter(compositeProgram = "layerComposite") {
+  const gl = { ...GL, MIN: 108 } as unknown as WebGL2RenderingContext;
+  class Context {
+    gl = gl;
+    blend = stateValue(false);
+    blendFunc = stateValue<[number, number]>([GL.ONE, GL.ONE_MINUS_SRC_ALPHA]);
+    blendEquation = stateValue(GL.FUNC_ADD);
+    /** The blend state each draw issued with, in order. */
+    draws: { program: string; func: [number, number]; equation: number }[] = [];
+    setColorMode(_colorMode: { mask: boolean[] }) {}
+  }
+  class FrameRenderContext {
+    constructor(readonly context: Context) {}
+    useProgram(name: string) {
+      return {
+        draw: () => {
+          this.context.setColorMode({ mask: [true, true, true, true] });
+          this.context.draws.push({
+            program: name,
+            func: this.context.blendFunc.current,
+            equation: this.context.blendEquation.current,
+          });
+        },
+      };
+    }
+  }
+  class Painter {
+    context = new Context();
+    renderLayer(
+      _painter: Painter,
+      _tileManager: unknown,
+      _layer: { id: string; type: string },
+      _coords: unknown[],
+      frame: FrameRenderContext,
+    ) {
+      frame.useProgram("fill").draw();
+      frame.useProgram(compositeProgram).draw();
+    }
+  }
+  const painter = new Painter();
+  const render = (layerSpec: { id: string; type: string }) =>
+    painter.renderLayer(painter, {}, layerSpec, [], new FrameRenderContext(painter.context));
+  return { map: { painter } as unknown as maplibregl.Map, context: painter.context, render };
+}
+
+describe("installing the render wrappers", () => {
+  it("blends only the composite draw when useProgram is on the frame context", () => {
+    const { map, context, render } = frameContextPainter();
+    assert.equal(installLayerBlendModes(map), true);
+    syncLayerBlendModes([
+      layer("abc", { style: { ...DEFAULT_LAYER_STYLE, blendMode: "multiply" } }),
+    ]);
+    render({ id: "layer-abc-fill", type: "fill" });
+    assert.equal(layerBlendModesSupported(), true);
+    const multiply = blendSpecFor("multiply", GL)!;
+    // The draw into the scratch buffer stays on alpha compositing; only the
+    // composite carries the mode.
+    assert.deepEqual(context.draws, [
+      { program: "fill", func: [GL.ONE, GL.ONE_MINUS_SRC_ALPHA], equation: GL.FUNC_ADD },
+      { program: "layerComposite", func: multiply.func, equation: multiply.equation },
+    ]);
+  });
+
+  it("still recognises the layerOpacity composite of maplibre-gl before 6.18", () => {
+    const { map, context, render } = frameContextPainter("layerOpacity");
+    assert.equal(installLayerBlendModes(map), true);
+    syncLayerBlendModes([
+      layer("abc", { style: { ...DEFAULT_LAYER_STYLE, blendMode: "multiply" } }),
+    ]);
+    render({ id: "layer-abc-fill", type: "fill" });
+    const multiply = blendSpecFor("multiply", GL)!;
+    assert.deepEqual(context.draws, [
+      { program: "fill", func: [GL.ONE, GL.ONE_MINUS_SRC_ALPHA], equation: GL.FUNC_ADD },
+      { program: "layerOpacity", func: multiply.func, equation: multiply.equation },
+    ]);
+  });
+});
+
 /**
  * `layer-blend-modes` drives three unexported `maplibre-gl` internals. The
  * runtime feature detection in `installLayerBlendModes` keeps a bump from
@@ -425,11 +525,30 @@ describe("the maplibre-gl render-seam mirror", () => {
     // limitation (see the module comment and docs/user-guide/layers.md), not a
     // choice. If a future maplibre-gl adds `circle-layer-opacity` or
     // `fill-extrusion-layer-opacity`, this fails and the caveat can be lifted.
+    //
+    // Style spec 26.9 already lists `fill-extrusion-layer-opacity`, but its
+    // `sdk-support` for js is still an issue link (maplibre-gl-js#4492), not a
+    // version: the renderer does not composite extrusions yet. Count only the
+    // properties GL JS supports, which is what the composite path depends on.
+    // The bundled `v8` export drops `sdk-support`, so read the reference JSON.
+    const reference = JSON.parse(
+      readFileSync(
+        new URL(
+          "../node_modules/@maplibre/maplibre-gl-style-spec/src/reference/v8.json",
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    ) as Record<string, Record<string, { "sdk-support"?: Record<string, { js?: string }> }>>;
+    const supportedInJs = (key: string, property: string): boolean => {
+      const js = reference[key]?.[property]?.["sdk-support"]?.["basic functionality"]?.js;
+      return typeof js === "string" && /^\d/.test(js);
+    };
     const withComposite = Object.keys(v8)
       .filter((key) => key.startsWith("paint_"))
       .filter((key) =>
-        Object.keys(v8[key as keyof typeof v8] as object).some((property) =>
-          property.endsWith("-layer-opacity"),
+        Object.keys(v8[key as keyof typeof v8] as object).some(
+          (property) => property.endsWith("-layer-opacity") && supportedInJs(key, property),
         ),
       )
       .sort();
@@ -454,7 +573,7 @@ describe("the maplibre-gl render-seam mirror", () => {
       "blendEquation",
       // The program the render-to-texture composite is drawn with, which is how
       // the wrapper tells the composite from the draws feeding it.
-      "layerOpacity",
+      "layerComposite",
     ]) {
       assert.match(
         bundle,

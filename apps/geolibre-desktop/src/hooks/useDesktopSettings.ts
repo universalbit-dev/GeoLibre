@@ -2,6 +2,11 @@ import {
   createDefaultMapView,
   isAllowedPluginManifestUrl,
   normalizeMapViewState,
+  normalizeLayerStyleEntries,
+  normalizeLayersFileContent,
+  type LayerGroup,
+  type GeoLibreLayer,
+  type LayerStyleFileEntry,
 } from "@geolibre/core";
 import { useEffect } from "react";
 import { create } from "zustand";
@@ -24,9 +29,22 @@ import {
   type ThemeScheme,
 } from "../lib/theme-schemes";
 import type { UpdateNotificationLevel } from "../lib/updates";
-import { migrateLegacyAiEnv } from "../lib/assistant/profiles";
+import { foldLegacyProfileModelField, migrateLegacyAiEnv } from "../lib/assistant/profiles";
+import {
+  normalizeS3Connections,
+  normalizeS3DefaultLocation,
+  type S3Connection,
+} from "../lib/s3-connections";
 import { ASSISTANT_PROVIDER_IDS } from "../lib/assistant/provider";
 import type { AssistantProfile } from "../lib/assistant/provider";
+import {
+  DEFAULT_TOUCH_UI_MODE,
+  isTouchUiMode,
+  TOUCH_UI_MODES,
+  type TouchUiMode,
+} from "../lib/touch-ui";
+
+export { DEFAULT_TOUCH_UI_MODE, TOUCH_UI_MODES, type TouchUiMode };
 
 /** Notification-granularity options, in order. Single source of truth. */
 export const UPDATE_NOTIFICATION_LEVELS: readonly UpdateNotificationLevel[] = [
@@ -46,6 +64,13 @@ export interface DesktopSettings {
   language: string;
   layout: DesktopLayoutSettings;
   pluginManifestUrls: string[];
+  /**
+   * Ids of external plugins whose top-level toolbar menus the user moved out of
+   * the banner (GeoLibre#2850). Such a menu renders inside the plugin's entry in
+   * Plugins → Installed instead. Device-local, like the rest of the plugin
+   * settings.
+   */
+  foldedPluginMenus: string[];
   /**
    * Personal API token for uploading projects to share.geolibre.app. The
    * desktop build keeps it in the OS credential store (see
@@ -89,6 +114,18 @@ export interface DesktopSettings {
    */
   defaultAiProfileId: string | null;
   /**
+   * S3 (and S3-compatible) connections used to read private buckets, matched
+   * by bucket name. Device-local, never in a project file. The secret key and
+   * session token of an access-key connection live in the OS credential store
+   * on desktop and in this blob on the web.
+   */
+  s3Connections: S3Connection[];
+  /**
+   * Where the S3 Browser opens (`s3://bucket/prefix/`), or "" for the last
+   * location browsed. Device-local like the connections.
+   */
+  s3DefaultLocation: string;
+  /**
    * Appearance preferences (the accent color scheme). The light/dark mode is
    * handled separately by `useThemeMode` (it tracks the OS / embed preference).
    */
@@ -120,6 +157,51 @@ export interface StartupSettings {
   center: [number, number];
   /** Zoom used for the untitled workspace when no project is provided. */
   zoom: number;
+  /**
+   * Layer styles file whose styles are applied, by layer name, to every layer
+   * added to the map. Null when none is set.
+   */
+  layerStyles: StartupLayerStyles | null;
+  /**
+   * Layers file whose layers are added to every untitled workspace: the one
+   * shown at launch and each File → New. Null when none is set.
+   */
+  layers: StartupLayers | null;
+  /** Open the S3 Browser panel when the app starts (not in the read-only viewer). */
+  openS3Browser: boolean;
+  /**
+   * Start the processing sidecar at launch so its Live MCP relay lets AI agents
+   * (the `live_*` MCP tools) drive the open map. Desktop only.
+   */
+  allowLiveMcp: boolean;
+}
+
+/**
+ * The layer styles file chosen in Startup settings. The parsed styles are
+ * kept here rather than re-read from `path` on each launch: the browser build
+ * never gets a readable path back from its picker, and on desktop the file may
+ * have moved. Choosing the file again picks up later edits to it.
+ */
+export interface StartupLayerStyles {
+  /** The file's name, for display. */
+  fileName: string;
+  /** The path (desktop) or file name (browser) it was read from. */
+  path: string;
+  entries: LayerStyleFileEntry[];
+}
+
+/**
+ * The layers file chosen in Startup settings, kept parsed for the same reasons
+ * as {@link StartupLayerStyles}. Its layers only reference their data, so the
+ * copy stays small.
+ */
+export interface StartupLayers {
+  /** The file's name, for display. */
+  fileName: string;
+  /** The path (desktop) or file name (browser) it was read from. */
+  path: string;
+  layers: GeoLibreLayer[];
+  layerGroups: LayerGroup[];
 }
 
 export interface ThemeSettings {
@@ -146,16 +228,54 @@ export interface DesktopLayoutSettings {
    * matter what the Settings toggle said (#1935).
    */
   browserPanelVisible: boolean;
+  /**
+   * Keep the bottom panels (attribute table, dashboard, Python console, SQL
+   * workspace, AI Assistant) under the map column instead of spanning the whole
+   * window, so the left and right docks keep their full height while one is
+   * open (#3157).
+   */
+  bottomPanelsUnderMap: boolean;
   /** Same as {@link browserPanelVisible}, for the Comments right panel. */
   commentsPanelVisible: boolean;
+  /**
+   * Compact Layers panel: each row shows only its visibility toggle, swatch,
+   * and name, and the opacity slider and action buttons appear on the selected
+   * row alone. Keeps a project with hundreds of layers (e.g. a KMZ of
+   * placemarks) scannable, like the Places tree in Google Earth (#3045).
+   */
+  compactLayerList: boolean;
   layerPanelVisible: boolean;
   showProjectInfo: boolean;
   stylePanelVisible: boolean;
   toolbarLabels: boolean;
+  /**
+   * Touch interface mode: `"auto"` enables touch sizing on coarse-pointer /
+   * mobile devices and activates the mobile shell on phones, `"touch"` forces
+   * touch UI on any device, and `"desktop"` forces classic desktop chrome.
+   */
+  touchUiMode: TouchUiMode;
 }
 
 /** Experience-level presets offered by the onboarding wizard and Settings. */
 export type ExperienceLevel = "beginner" | "intermediate" | "advanced";
+
+/** Role-focused workspace persona presets built on top of {@link UiProfileSettings}. */
+export type WorkspaceModeId =
+  | "explorer"
+  | "analyst"
+  | "cartographer"
+  | "3d-remote-sensing"
+  | "field"
+  | "developer";
+
+export const WORKSPACE_MODE_IDS: readonly WorkspaceModeId[] = [
+  "explorer",
+  "analyst",
+  "cartographer",
+  "3d-remote-sensing",
+  "field",
+  "developer",
+];
 
 export interface UiProfileSettings {
   /**
@@ -169,6 +289,8 @@ export interface UiProfileSettings {
    * (the user manually toggled an item). Only used to highlight the active preset.
    */
   level: ExperienceLevel | null;
+  /** Active role-focused workspace persona, or null when using a generic/custom profile. */
+  workspaceMode?: WorkspaceModeId | null;
   /** Whether the first-launch onboarding wizard has been completed or dismissed. */
   onboarded: boolean;
   /**
@@ -217,11 +339,14 @@ export function setSettingsKeychainWritable(writable: boolean): void {
 
 export const DEFAULT_DESKTOP_LAYOUT_SETTINGS: DesktopLayoutSettings = {
   browserPanelVisible: true,
+  bottomPanelsUnderMap: true,
   commentsPanelVisible: true,
+  compactLayerList: false,
   layerPanelVisible: true,
   showProjectInfo: true,
   stylePanelVisible: true,
   toolbarLabels: true,
+  touchUiMode: DEFAULT_TOUCH_UI_MODE,
 };
 
 export const DEFAULT_UI_PROFILE_SETTINGS: UiProfileSettings = {
@@ -231,6 +356,7 @@ export const DEFAULT_UI_PROFILE_SETTINGS: UiProfileSettings = {
   // curated preset from the Settings dialog.
   enabled: false,
   level: null,
+  workspaceMode: null,
   onboarded: true,
   locked: false,
   hiddenDataSources: [],
@@ -251,6 +377,10 @@ export const DEFAULT_STARTUP_SETTINGS: StartupSettings = {
   globeByDefault: true,
   center: [...createDefaultMapView().center],
   zoom: createDefaultMapView().zoom,
+  layerStyles: null,
+  layers: null,
+  openS3Browser: false,
+  allowLiveMcp: false,
 };
 
 export const DEFAULT_THEME_SETTINGS: ThemeSettings = {
@@ -263,12 +393,15 @@ const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   language: "",
   layout: DEFAULT_DESKTOP_LAYOUT_SETTINGS,
   pluginManifestUrls: [],
+  foldedPluginMenus: [],
   shareToken: "",
   cesiumIonToken: "",
   mapboxAccessToken: "",
   arcgisApiKey: "",
   aiProfiles: [],
   defaultAiProfileId: null,
+  s3Connections: [],
+  s3DefaultLocation: "",
   theme: DEFAULT_THEME_SETTINGS,
   uiProfile: DEFAULT_UI_PROFILE_SETTINGS,
   updates: DEFAULT_UPDATE_SETTINGS,
@@ -297,6 +430,7 @@ export function normalizeDesktopSettings(settings: unknown): DesktopSettings {
     pluginManifestUrls: normalizeStringList(candidate.pluginManifestUrls).filter(
       isAllowedPluginManifestUrl,
     ),
+    foldedPluginMenus: normalizeStringList(candidate.foldedPluginMenus),
     shareToken: typeof candidate.shareToken === "string" ? candidate.shareToken.trim() : "",
     mapboxAccessToken:
       typeof candidate.mapboxAccessToken === "string" ? candidate.mapboxAccessToken.trim() : "",
@@ -311,6 +445,8 @@ export function normalizeDesktopSettings(settings: unknown): DesktopSettings {
       typeof candidate.defaultAiProfileId === "string" && candidate.defaultAiProfileId.trim()
         ? candidate.defaultAiProfileId.trim()
         : null,
+    s3Connections: normalizeS3Connections(candidate.s3Connections),
+    s3DefaultLocation: normalizeS3DefaultLocation(candidate.s3DefaultLocation),
     theme: normalizeThemeSettings(candidate.theme),
     uiProfile: normalizeUiProfileSettings(candidate.uiProfile),
     updates: normalizeUpdateSettings(candidate.updates),
@@ -344,7 +480,37 @@ function normalizeStartupSettings(startup: unknown): StartupSettings {
     globeByDefault: typeof candidate.globeByDefault === "boolean" ? candidate.globeByDefault : true,
     center: view.center,
     zoom: view.zoom,
+    layerStyles: normalizeStartupLayerStyles(candidate.layerStyles),
+    layers: normalizeStartupLayers(candidate.layers),
+    openS3Browser: candidate.openS3Browser === true,
+    allowLiveMcp: candidate.allowLiveMcp === true,
   };
+}
+
+function normalizeStartupLayerStyles(value: unknown): StartupLayerStyles | null {
+  if (!value || typeof value !== "object") return null;
+  const candidate = value as Partial<Record<keyof StartupLayerStyles, unknown>>;
+  const entries = normalizeLayerStyleEntries(candidate.entries);
+  if (entries.length === 0) return null;
+  const path = typeof candidate.path === "string" ? candidate.path : "";
+  const fileName =
+    typeof candidate.fileName === "string" && candidate.fileName.trim()
+      ? candidate.fileName.trim()
+      : path;
+  return { fileName, path, entries };
+}
+
+function normalizeStartupLayers(value: unknown): StartupLayers | null {
+  if (!value || typeof value !== "object") return null;
+  const candidate = value as Partial<Record<keyof StartupLayers, unknown>>;
+  const content = normalizeLayersFileContent(candidate);
+  if (content.layers.length === 0) return null;
+  const path = typeof candidate.path === "string" ? candidate.path : "";
+  const fileName =
+    typeof candidate.fileName === "string" && candidate.fileName.trim()
+      ? candidate.fileName.trim()
+      : path;
+  return { fileName, path, ...content };
 }
 
 /**
@@ -395,7 +561,7 @@ function normalizeAssistantProfiles(value: unknown, legacyEnv: unknown): Assista
         }
       }
 
-      profiles.push({ id, name, provider, modelId, fieldValues });
+      profiles.push(foldLegacyProfileModelField({ id, name, provider, modelId, fieldValues }));
     }
   }
 
@@ -466,6 +632,11 @@ function normalizeUiProfileSettings(profile: unknown): UiProfileSettings {
       EXPERIENCE_LEVELS.includes(candidate.level as ExperienceLevel)
         ? (candidate.level as ExperienceLevel)
         : null,
+    workspaceMode:
+      typeof candidate.workspaceMode === "string" &&
+      WORKSPACE_MODE_IDS.includes(candidate.workspaceMode as WorkspaceModeId)
+        ? (candidate.workspaceMode as WorkspaceModeId)
+        : null,
     onboarded:
       typeof candidate.onboarded === "boolean"
         ? candidate.onboarded
@@ -492,10 +663,18 @@ function normalizeDesktopLayoutSettings(layout: unknown): DesktopLayoutSettings 
       typeof candidate.browserPanelVisible === "boolean"
         ? candidate.browserPanelVisible
         : DEFAULT_DESKTOP_LAYOUT_SETTINGS.browserPanelVisible,
+    bottomPanelsUnderMap:
+      typeof candidate.bottomPanelsUnderMap === "boolean"
+        ? candidate.bottomPanelsUnderMap
+        : DEFAULT_DESKTOP_LAYOUT_SETTINGS.bottomPanelsUnderMap,
     commentsPanelVisible:
       typeof candidate.commentsPanelVisible === "boolean"
         ? candidate.commentsPanelVisible
         : DEFAULT_DESKTOP_LAYOUT_SETTINGS.commentsPanelVisible,
+    compactLayerList:
+      typeof candidate.compactLayerList === "boolean"
+        ? candidate.compactLayerList
+        : DEFAULT_DESKTOP_LAYOUT_SETTINGS.compactLayerList,
     layerPanelVisible:
       typeof candidate.layerPanelVisible === "boolean"
         ? candidate.layerPanelVisible
@@ -512,6 +691,9 @@ function normalizeDesktopLayoutSettings(layout: unknown): DesktopLayoutSettings 
       typeof candidate.toolbarLabels === "boolean"
         ? candidate.toolbarLabels
         : DEFAULT_DESKTOP_LAYOUT_SETTINGS.toolbarLabels,
+    touchUiMode: isTouchUiMode(candidate.touchUiMode)
+      ? candidate.touchUiMode
+      : DEFAULT_DESKTOP_LAYOUT_SETTINGS.touchUiMode,
   };
 }
 
@@ -527,14 +709,54 @@ function loadDesktopSettings(): DesktopSettings {
   }
 }
 
+// Non-persisted baseline captured while a signed-in group deployment policy
+// overrides `desktopSettings.uiProfile`. Keeping the baseline separate ensures
+// group-policy UI profiles are never written to localStorage and signing out
+// restores the exact pre-sign-in profile without stale state.
+let persistedUiProfileBaseline: UiProfileSettings | null = null;
+
+/** True while a signed-in group deployment policy is overriding the UI profile. */
+export function isGroupPolicyUiProfileActive(): boolean {
+  return persistedUiProfileBaseline !== null;
+}
+
+/**
+ * Install an ephemeral UI profile derived from a signed-in group deployment
+ * policy, or pass null to restore the pre-sign-in baseline UI profile cleanly.
+ */
+export function applyGroupPolicyUiProfile(uiProfile: UiProfileSettings | null): void {
+  const { desktopSettings, setDesktopSettings } = useDesktopSettingsStore.getState();
+  if (uiProfile !== null) {
+    persistedUiProfileBaseline ??= desktopSettings.uiProfile;
+    setDesktopSettings({
+      ...desktopSettings,
+      uiProfile: normalizeUiProfileSettings(uiProfile),
+    });
+    return;
+  }
+  if (persistedUiProfileBaseline === null) return;
+  const restored = persistedUiProfileBaseline;
+  persistedUiProfileBaseline = null;
+  setDesktopSettings({
+    ...desktopSettings,
+    uiProfile: restored,
+  });
+}
+
 /**
  * The localStorage form of `settings`. On desktop the credentials are stripped
  * (they live in the OS credential store), except legacy values whose migration
- * failed this session.
+ * failed this session. When a group deployment policy is overriding `uiProfile`,
+ * the pre-sign-in baseline is persisted instead so no identity-scoped policy
+ * ever leaks across sessions.
  */
 export function serializeDesktopSettingsForStorage(settings: DesktopSettings): string {
-  if (credentialStorageLocation() === "browser") return JSON.stringify(settings);
-  const { publicSettings } = splitDesktopSettingsSecrets(settings);
+  const toPersist =
+    persistedUiProfileBaseline !== null
+      ? { ...settings, uiProfile: persistedUiProfileBaseline }
+      : settings;
+  if (credentialStorageLocation() === "browser") return JSON.stringify(toPersist);
+  const { publicSettings } = splitDesktopSettingsSecrets(toPersist);
   return JSON.stringify(
     preservedLegacyCredentialSecrets
       ? mergeDesktopSettingsSecrets(publicSettings, preservedLegacyCredentialSecrets)
@@ -561,6 +783,15 @@ export const useDesktopSettingsStore = create<DesktopSettingsState>((set) => ({
   desktopSettings: loadDesktopSettings(),
   setDesktopSettings: (settings) => set({ desktopSettings: normalizeDesktopSettings(settings) }),
 }));
+
+/** Update only `layout.touchUiMode` without overwriting other desktop settings. */
+export function setTouchUiMode(mode: TouchUiMode): void {
+  const { desktopSettings, setDesktopSettings } = useDesktopSettingsStore.getState();
+  setDesktopSettings({
+    ...desktopSettings,
+    layout: { ...desktopSettings.layout, touchUiMode: mode },
+  });
+}
 
 /** Apply settings supplied by an embed URL without replacing this browser's saved preferences. */
 export function applyTemporaryDesktopSettings(settings: unknown): void {

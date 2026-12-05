@@ -1,6 +1,6 @@
 """Widget-free operations on whole GeoLibre project dicts.
 
-``project.py`` *builds* pieces (a layer, a plugin-state blob). This module
+The ``project`` package *builds* pieces (a layer, a plugin-state blob). This module
 *applies* them to a project: adding and restyling layers, moving the camera,
 composing the map controls, and reading a project back as a summary.
 
@@ -78,6 +78,36 @@ def _finite(value: Any, field: str) -> float:
     return number
 
 
+def parse_project_bytes(raw: bytes, source: str | Path = "<memory>") -> dict[str, Any]:
+    """Parse raw UTF-8 JSON bytes into a normalized GeoLibre project dict.
+
+    Args:
+        raw: Raw UTF-8 project file bytes.
+        source: Display label for error messages.
+
+    Returns:
+        The parsed project dict with ``layers`` guaranteed to be a list.
+
+    Raises:
+        ValueError: If ``raw`` exceeds ``MAX_PROJECT_BYTES``, is not valid UTF-8
+            JSON, or does not decode to a JSON object.
+    """
+    if len(raw) > MAX_PROJECT_BYTES:
+        raise ValueError(f"Project file exceeds the {MAX_PROJECT_BYTES // (1024 * 1024)} MB limit")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Project file is not valid JSON: {source} ({exc})") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Project file must contain a JSON object: {source}")
+    # `layers` is the one field every operation here indexes into. Seeding it
+    # keeps a hand-written or truncated project usable instead of raising a
+    # KeyError from deep inside an unrelated call.
+    if not isinstance(data.get("layers"), list):
+        data["layers"] = []
+    return data
+
+
 def load_project(path: str | Path) -> dict[str, Any]:
     """Read a ``.geolibre.json`` file into a project dict.
 
@@ -96,26 +126,106 @@ def load_project(path: str | Path) -> dict[str, Any]:
         raise ValueError(f"Project file not found: {file}")
     if file.stat().st_size > MAX_PROJECT_BYTES:
         raise ValueError(f"Project file exceeds the {MAX_PROJECT_BYTES // (1024 * 1024)} MB limit")
+    return parse_project_bytes(file.read_bytes(), file)
+
+
+_GEOJSON_TYPES = frozenset(
+    {
+        "FeatureCollection",
+        "Feature",
+        "GeometryCollection",
+        "Point",
+        "MultiPoint",
+        "LineString",
+        "MultiLineString",
+        "Polygon",
+        "MultiPolygon",
+    }
+)
+
+
+def _serialize_json_key(key: Any) -> str:
+    """Encode a dict key matching Python's standard ``json.dumps`` semantics."""
+    if isinstance(key, str):
+        return json.dumps(key, allow_nan=False)
+    if isinstance(key, bool):
+        return '"true"' if key else '"false"'
+    if key is None:
+        return '"null"'
+    if isinstance(key, (int, float)):
+        return json.dumps(json.dumps(key, allow_nan=False))
+    raise TypeError(f"keys must be str, int, float, bool or None, not {type(key).__name__}")
+
+
+def _serialize_project_value(value: Any, depth: int) -> str:
+    """Serialize a project value with indented structure and compact GeoJSON."""
+    if isinstance(value, dict):
+        if isinstance(value.get("type"), str) and value["type"] in _GEOJSON_TYPES:
+            return json.dumps(value, separators=(",", ":"), allow_nan=False)
+        if not value:
+            return "{}"
+        pad = "  " * (depth + 1)
+        close_pad = "  " * depth
+        entries = [
+            f"{_serialize_json_key(key)}: {_serialize_project_value(entry, depth + 1)}"
+            for key, entry in value.items()
+        ]
+        return "{\n" + pad + (",\n" + pad).join(entries) + "\n" + close_pad + "}"
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return "[]"
+        pad = "  " * (depth + 1)
+        close_pad = "  " * depth
+        entries = [_serialize_project_value(entry, depth + 1) for entry in value]
+        return "[\n" + pad + (",\n" + pad).join(entries) + "\n" + close_pad + "]"
+    return json.dumps(value, allow_nan=False)
+
+
+def serialize_project_bytes(project: dict[str, Any], *, max_bytes: int | None = None) -> bytes:
+    """Serialize a project dict to formatted UTF-8 bytes with an optional byte cap."""
+    encoded = (_serialize_project_value(project, 0) + "\n").encode("utf-8")
+    if max_bytes is not None and len(encoded) > max_bytes:
+        raise ValueError(f"Project file exceeds the {max_bytes // (1024 * 1024)} MB limit")
+    return encoded
+
+
+def save_project_bytes(
+    path: str | Path,
+    payload: bytes,
+    *,
+    before_replace: Callable[[], None] | None = None,
+) -> Path:
+    """Atomically write serialized UTF-8 LF-only project bytes to disk.
+
+    Always writes LF line endings (binary mode) so project files produce
+    identical SHA-256 ``projectVersion`` fingerprints across platforms.
+    """
+    file = Path(path).expanduser()
+    file.parent.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile(
+        "wb", dir=file.parent, prefix=f".{file.name}.", delete=False
+    )
+    temporary = Path(handle.name)
     try:
-        data = json.loads(file.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Project file is not valid JSON: {file} ({exc})") from exc
-    if not isinstance(data, dict):
-        raise ValueError(f"Project file must contain a JSON object: {file}")
-    # `layers` is the one field every operation here indexes into. Seeding it
-    # keeps a hand-written or truncated project usable instead of raising a
-    # KeyError from deep inside an unrelated call.
-    if not isinstance(data.get("layers"), list):
-        data["layers"] = []
-    return data
+        with handle:
+            handle.write(payload)
+        if file.exists():
+            os.chmod(temporary, stat.S_IMODE(file.stat().st_mode))
+        if before_replace is not None:
+            before_replace()
+        os.replace(temporary, file)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    return file
 
 
 def save_project(path: str | Path, project: dict[str, Any]) -> Path:
-    """Write a project dict to disk as formatted JSON.
+    """Write a project dict to disk as formatted UTF-8 JSON with LF line endings.
 
-    Parent directories are created. The file is written with a trailing newline
-    and two-space indentation so it reads and diffs like the rest of the repo's
-    JSON.
+    Parent directories are created. The file is written with a trailing LF
+    newline and two-space indentation so it reads, diffs, and hashes
+    identically across platforms.
 
     The write goes to a temporary file alongside the destination and is then
     moved into place, so an interrupted write cannot leave a half-written
@@ -140,30 +250,7 @@ def save_project(path: str | Path, project: dict[str, Any]) -> Path:
     Returns:
         The resolved path written to.
     """
-    file = Path(path).expanduser()
-    file.parent.mkdir(parents=True, exist_ok=True)
-    handle = tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", dir=file.parent, prefix=f".{file.name}.", delete=False
-    )
-    temporary = Path(handle.name)
-    try:
-        with handle:
-            # allow_nan=False so an Infinity/NaN that reached the dict by some
-            # other path fails loudly here rather than being written as a bare
-            # token the app's JSON.parse rejects. Camera fields are already
-            # checked at the setter (see _finite); this is the backstop.
-            handle.write(json.dumps(project, indent=2, allow_nan=False) + "\n")
-        # NamedTemporaryFile creates at 0600. Carry the destination's mode over
-        # so re-saving an existing project does not quietly make it private —
-        # the MCP server calls this on every edit, however small. S_IMODE drops
-        # the file-type bits, keeping only the permissions.
-        if file.exists():
-            os.chmod(temporary, stat.S_IMODE(file.stat().st_mode))
-        os.replace(temporary, file)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
-    return file
+    return save_project_bytes(path, serialize_project_bytes(project))
 
 
 # -- layer lookup -------------------------------------------------------------
@@ -317,6 +404,7 @@ def describe_project(project: dict[str, Any]) -> dict[str, Any]:
         "layerCount": len(layers_of(project)),
         "layers": [layer_summary(layer) for layer in layers_of(project) if isinstance(layer, dict)],
         "mapControls": controls,
+        **({"bookmarks": bookmark_summary(project)} if project.get("bookmarks") else {}),
     }
 
 
@@ -424,7 +512,7 @@ def add_layer(project: dict[str, Any], layer: dict[str, Any], *, index: int | No
 
     Args:
         project: The project dict (mutated in place).
-        layer: A layer dict from one of the ``project.py`` builders.
+        layer: A layer dict from one of the ``geolibre.project`` builders.
         index: Draw-order position; appended (drawn on top) when omitted.
 
     Returns:
@@ -461,8 +549,100 @@ def remove_layer(project: dict[str, Any], ref: str) -> str:
     layer = find_layer(project, ref)
     layers_of(project).remove(layer)
     layer_id = str(layer["id"])
+    styles = project.get("styles")
+    if isinstance(styles, dict):
+        styles.pop(layer_id, None)
     _drop_swipe_reference(project, layer)
+    _drop_layer_references(project, layer_id)
     return layer_id
+
+
+def duplicate_layer(
+    project: dict[str, Any],
+    ref: str,
+    *,
+    name: str | None = None,
+    index: int | None = None,
+) -> dict[str, Any]:
+    """Duplicate an existing layer, assigning it a fresh id.
+
+    The copy is appended to the draw order (drawn on top) unless ``index`` is
+    given. Any top-level ``project["styles"][source_id]`` entry is copied under
+    the new layer id as well.
+
+    Args:
+        project: The project dict (mutated in place).
+        ref: A layer id or display name.
+        name: Display name for the copy; defaults to ``"<source name> copy"``.
+        index: Optional draw-order position; appended when omitted.
+
+    Returns:
+        A summary of the newly created layer copy.
+
+    Raises:
+        ValueError: If ``ref`` does not resolve to one layer, or ``name`` is
+            blank or reserved.
+    """
+    source = find_layer(project, ref)
+    if name is not None:
+        cleaned = str(name).strip()
+        if not cleaned:
+            raise ValueError("layer name cannot be blank")
+        target_name = cleaned
+    else:
+        target_name = f"{source.get('name', 'Layer')} copy"
+    _reject_reserved_name(target_name)
+    cloned = copy.deepcopy(source)
+    old_id = str(source.get("id", ""))
+    new_id = str(uuid.uuid4())
+    cloned["id"] = new_id
+    cloned["name"] = target_name
+    add_layer(project, cloned, index=index)
+    styles = project.get("styles")
+    if isinstance(styles, dict) and old_id in styles:
+        styles[new_id] = copy.deepcopy(styles[old_id])
+    return layer_summary(cloned)
+
+
+def _drop_layer_references(project: dict[str, Any], layer_id: str) -> None:
+    """Scrub a removed layer id from every project part that references it.
+
+    Covers bookmarks, story chapters, split views, dashboard widgets, and
+    Print Layout blocks.
+    """
+    _drop_dashboard_and_print_references(project, layer_id)
+    bookmarks = project.get("bookmarks")
+    if isinstance(bookmarks, list):
+        for bookmark in bookmarks:
+            if not isinstance(bookmark, dict):
+                continue
+            extra = bookmark.get("extra")
+            if isinstance(extra, dict) and isinstance(extra.get("visibleLayerIds"), list):
+                extra["visibleLayerIds"] = [
+                    value for value in extra["visibleLayerIds"] if value != layer_id
+                ]
+    story = project.get("storymap")
+    chapters = story.get("chapters") if isinstance(story, dict) else None
+    if isinstance(chapters, list):
+        for chapter in chapters:
+            if not isinstance(chapter, dict):
+                continue
+            for key in ("onChapterEnter", "onChapterExit"):
+                entries = chapter.get(key)
+                if isinstance(entries, list):
+                    chapter[key] = [
+                        entry
+                        for entry in entries
+                        if not (isinstance(entry, dict) and entry.get("layerId") == layer_id)
+                    ]
+    secondary_views = project.get("secondaryMapViews")
+    if isinstance(secondary_views, list):
+        for pane in secondary_views:
+            if not isinstance(pane, dict):
+                continue
+            vis = pane.get("layerVisibility")
+            if isinstance(vis, dict):
+                vis.pop(layer_id, None)
 
 
 def _drop_swipe_reference(project: dict[str, Any], layer: dict[str, Any]) -> None:
@@ -518,7 +698,7 @@ def update_layer(
     if visible is not None:
         layer["visible"] = bool(visible)
     if opacity is not None:
-        layer["opacity"] = min(1.0, max(0.0, float(opacity)))
+        layer["opacity"] = min(1.0, max(0.0, _finite(opacity, "opacity")))
     if index is not None:
         layers = layers_of(project)
         layers.remove(layer)
@@ -545,12 +725,19 @@ def apply_style(project: dict[str, Any], ref: str, style: dict[str, Any]) -> dic
     if not isinstance(style, dict):
         raise ValueError(f"style must be an object of style keys, got {type(style).__name__}")
     layer = find_layer(project, ref)
+    layer_id = str(layer.get("id", ""))
+    styles = project.get("styles")
+    top_level = styles.get(layer_id) if isinstance(styles, dict) else None
     current = layer.get("style")
     merged = (
         dict(current) if isinstance(current, dict) else copy.deepcopy(_project.DEFAULT_LAYER_STYLE)
     )
+    if isinstance(top_level, dict):
+        merged.update(top_level)
     merged.update(style)
     layer["style"] = merged
+    if isinstance(styles, dict) and layer_id in styles:
+        styles[layer_id] = copy.deepcopy(merged)
     return merged
 
 
@@ -643,6 +830,91 @@ def clear_popup(project: dict[str, Any], ref: str) -> dict[str, Any]:
     """
     layer = find_layer(project, ref)
     layer.pop("popup", None)
+    return layer_summary(layer)
+
+
+def set_layer_metadata(
+    project: dict[str, Any],
+    ref: str,
+    *,
+    merge: bool = False,
+    **fields: Any,
+) -> dict[str, Any] | None:
+    """Set a layer's descriptive (catalog) metadata.
+
+    This is what the app's layer Metadata dialog edits and exports as a STAC
+    Item: title, abstract, keywords, license, attribution, contact, lineage,
+    temporal extent and links. See :func:`geolibre.project.layer_metadata`.
+
+    Args:
+        project: The project dict (mutated in place).
+        ref: A layer id or display name.
+        merge: Keep the layer's existing fields that ``fields`` does not name,
+            instead of replacing the whole block.
+        **fields: Keyword arguments of :func:`geolibre.project.layer_metadata`
+            (``title``, ``abstract``, ``keywords``, ``license``,
+            ``attribution``, ``contact``, ``lineage``, ``temporal_extent``,
+            ``links``).
+
+    Returns:
+        The layer's metadata block after the change, or ``None`` when it ended
+        up empty (and was removed).
+
+    Raises:
+        ValueError: If the reference does not resolve to exactly one layer, a
+            field name is unknown, or a value fails validation.
+    """
+    unknown = sorted(set(fields) - set(_METADATA_FIELD_KEYS))
+    if unknown:
+        raise ValueError(f"unknown layer metadata field(s): {', '.join(unknown)}")
+    layer = find_layer(project, ref)
+    built = _project.layer_metadata(**fields) or {}
+    if merge:
+        current = _project.normalize_layer_metadata(layer.get("descriptiveMetadata")) or {}
+        # The keys the caller named replace the stored ones -- including a key
+        # passed as blank, which clears it.
+        named = {_METADATA_FIELD_KEYS[name] for name in fields}
+        built = {
+            **{key: value for key, value in current.items() if key not in named},
+            **built,
+        }
+    metadata = _project.normalize_layer_metadata(built)
+    if metadata is None:
+        layer.pop("descriptiveMetadata", None)
+    else:
+        layer["descriptiveMetadata"] = metadata
+    return copy.deepcopy(metadata)
+
+
+#: Keyword argument of :func:`set_layer_metadata` -> stored camelCase key.
+_METADATA_FIELD_KEYS = {
+    "title": "title",
+    "abstract": "abstract",
+    "keywords": "keywords",
+    "license": "license",
+    "attribution": "attribution",
+    "contact": "contact",
+    "lineage": "lineage",
+    "temporal_extent": "temporalExtent",
+    "links": "links",
+}
+
+
+def clear_layer_metadata(project: dict[str, Any], ref: str) -> dict[str, Any]:
+    """Drop a layer's descriptive metadata.
+
+    Args:
+        project: The project dict (mutated in place).
+        ref: A layer id or display name.
+
+    Returns:
+        A summary of the updated layer.
+
+    Raises:
+        ValueError: If the reference does not resolve to exactly one layer.
+    """
+    layer = find_layer(project, ref)
+    layer.pop("descriptiveMetadata", None)
     return layer_summary(layer)
 
 
@@ -743,6 +1015,34 @@ def classify_layer(
 
 
 _RENDERERS = frozenset({"maplibre", "cesium", "mapbox", "arcgis"})
+_PROJECTIONS = frozenset({"globe", "mercator"})
+
+
+def set_projection(project: dict[str, Any], projection: str) -> str:
+    """Set the persisted map projection (``"globe"`` or ``"mercator"``).
+
+    Args:
+        project: The project dict (mutated in place).
+        projection: ``"globe"`` or ``"mercator"``.
+
+    Returns:
+        The validated projection name.
+
+    Raises:
+        ValueError: If ``projection`` is not ``"globe"`` or ``"mercator"``.
+    """
+    if not isinstance(projection, str) or projection not in _PROJECTIONS:
+        raise ValueError(f"projection must be 'globe' or 'mercator', got {projection!r}")
+    preferences = project.get("preferences")
+    if not isinstance(preferences, dict):
+        preferences = {}
+        project["preferences"] = preferences
+    map_prefs = preferences.get("map")
+    if not isinstance(map_prefs, dict):
+        map_prefs = {}
+        preferences["map"] = map_prefs
+    map_prefs["projection"] = projection
+    return projection
 
 
 def _is_renderer(value: Any) -> bool:
@@ -1008,6 +1308,125 @@ def color_ramp_names() -> list[str]:
 # -- map controls -------------------------------------------------------------
 
 
+def set_point_cloud_classes(
+    project: dict[str, Any], classes: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Set the point cloud annotator's custom classes (its label schema).
+
+    Replaces the custom classes and keeps the saved point labels, instance ids
+    and 3D boxes. The annotator applies them when the project opens, so the
+    LiDAR layer draws those codes in their colour and names them in its
+    legend, and the classes can be assigned from the annotator's panel.
+
+    Args:
+        project: The project dict (mutated in place).
+        classes: ``{"code", "name", "color"}`` dicts; see
+            :func:`geolibre.project.point_cloud_class_schema`. An empty list
+            clears them.
+
+    Returns:
+        The validated classes as saved.
+
+    Raises:
+        ValueError: For an invalid class.
+    """
+    schema = _project.point_cloud_class_schema(classes)
+    plugins = _project.ensure_plugins_block(project)
+    current = plugins["settings"].get(_project.POINT_CLOUD_ANNOTATION_PLUGIN_ID)
+    state = dict(current) if isinstance(current, dict) else {}
+    state.setdefault("version", 1)
+    state.setdefault("sources", [])
+    state.setdefault("cuboids", [])
+    state["customClasses"] = schema
+    # The annotator restores its state whether or not its panel is open, so
+    # the classes apply without opening the panel.
+    _project.set_plugin_state(
+        project, _project.POINT_CLOUD_ANNOTATION_PLUGIN_ID, state, activate=False
+    )
+    return schema
+
+
+def lidar_source_urls(project: dict[str, Any]) -> list[str]:
+    """The URLs of the project's LiDAR point cloud layers.
+
+    Args:
+        project: The project dict.
+
+    Returns:
+        Each LiDAR layer's source URL, in layer order.
+    """
+    urls: list[str] = []
+    for layer in layers_of(project):
+        source = layer.get("source")
+        if (
+            isinstance(source, dict)
+            and source.get("type") == "lidar"
+            and isinstance(source.get("url"), str)
+        ):
+            urls.append(source["url"])
+    return urls
+
+
+def merge_point_labels(
+    project: dict[str, Any],
+    url: str,
+    labels: dict[str, dict[int, int]],
+    instances: dict[str, dict[int, int]] | None = None,
+) -> int:
+    """Merge point labels into the annotator's saved state for one source.
+
+    New edits override any saved edit for the same point; other saved labels,
+    boxes, vectors and custom classes are kept.
+
+    Args:
+        project: The project dict (mutated in place).
+        url: The point cloud's source URL (its LiDAR layer's URL).
+        labels: Node key -> {index within node: class}.
+        instances: Node key -> {index within node: instance id}, optional.
+
+    Returns:
+        How many point edits were merged.
+    """
+    from . import pointcloud as _pointcloud
+
+    plugins = _project.ensure_plugins_block(project)
+    current = plugins["settings"].get(_project.POINT_CLOUD_ANNOTATION_PLUGIN_ID)
+    state = dict(current) if isinstance(current, dict) else {}
+    state.setdefault("version", 1)
+    state.setdefault("cuboids", [])
+
+    def merge(key: str, edits_by_node: dict[str, dict[int, int]], wide: bool) -> None:
+        entries = [entry for entry in state.get(key) or [] if isinstance(entry, dict)]
+        entry = next((item for item in entries if item.get("url") == url), None)
+        if entry is None:
+            entry = {"url": url, "nodes": {}}
+            entries.append(entry)
+        nodes = dict(entry.get("nodes") or {})
+        for node_key, edits in edits_by_node.items():
+            existing: dict[int, int] = {}
+            if isinstance(nodes.get(node_key), str):
+                try:
+                    existing = _project._decode_point_label_node_sized(
+                        nodes[node_key], _project.MAX_POINT_LABEL_NODE_BYTES, wide
+                    )[0]
+                except ValueError:
+                    existing = {}
+            existing.update(edits)
+            nodes[node_key] = _pointcloud.encode_point_label_node(existing, wide=wide)
+        entry["nodes"] = nodes
+        state[key] = entries
+
+    merge("sources", labels, wide=False)
+    if instances:
+        merge("instances", instances, wide=True)
+    _project.set_plugin_state(
+        project, _project.POINT_CLOUD_ANNOTATION_PLUGIN_ID, state, activate=False
+    )
+    return sum(len(edits) for edits in labels.values()) + sum(
+        len(edits) for edits in (instances or {}).values()
+    )
+
+
 def merge_components_state(
     project: dict[str, Any],
     key: str,
@@ -1223,7 +1642,7 @@ def add_colorbar(
         raise ValueError(f"orientation must be one of {sorted(ORIENTATIONS)}, got {orientation!r}")
     if position not in CONTROL_POSITIONS:
         raise ValueError(f"position must be one of {sorted(CONTROL_POSITIONS)}, got {position!r}")
-    vmin_f, vmax_f = float(vmin), float(vmax)
+    vmin_f, vmax_f = _finite(vmin, "vmin"), _finite(vmax, "vmax")
     # The app's normalizer only fixes vmin == vmax; an inverted range would
     # otherwise render a reversed gradient, so reject it here.
     if vmin_f >= vmax_f:
@@ -1367,3 +1786,1151 @@ def add_swipe(
         position=control_position,
     )
     return state
+
+
+# -- filters, labels, plugin state ---------------------------------------------
+
+
+def set_layer_filter(project: dict[str, Any], ref: str, expression: Any) -> dict[str, Any]:
+    """Set or clear a layer's persistent feature filter.
+
+    The filter is the project's ``filterExpression`` -- the same one the app's
+    **Select by Expression -> Filter layer** writes. It hides the features that
+    do not match without changing the data, and combines with quick filters
+    and the Time Slider window.
+
+    Args:
+        project: The project dict (mutated in place).
+        ref: A layer id or display name.
+        expression: A boolean MapLibre expression (list or JSON string), e.g.
+            ``[">=", ["get", "population"], 100000]``; ``None`` or ``[]``
+            clears the filter.
+
+    Returns:
+        A summary of the layer, with the filter that is now set (or ``None``).
+
+    Raises:
+        ValueError: If the reference does not resolve to exactly one layer, or
+            the expression is not a boolean expression array.
+    """
+    layer = find_layer(project, ref)
+    if expression is None or expression == [] or expression == "":
+        layer.pop("filterExpression", None)
+    else:
+        layer["filterExpression"] = _project.filter_expression(expression)
+    return {**layer_summary(layer), "filterExpression": layer.get("filterExpression")}
+
+
+def _layer_features(layer: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """A layer's inline features, or ``None`` when it has no local copy."""
+    geojson = layer.get("geojson")
+    if isinstance(geojson, dict) and isinstance(geojson.get("features"), list):
+        return geojson["features"]
+    return None
+
+
+def set_floor_picker(
+    project: dict[str, Any],
+    ref: str,
+    field: str | None,
+    level: Any = None,
+    *,
+    mode: str | None = None,
+) -> dict[str, Any]:
+    """Link a multi-floor layer to the app's on-map floor picker, or unlink it.
+
+    The floor picker lists the floors found in ``field`` across every linked
+    layer and draws one floor (``mode="only"``) or a floor and the ones below
+    it (``mode="below"``). It reads OpenStreetMap ``level`` values such as
+    ``"0;1"`` and ``"-1-0"``, plain numbers, and IMDF ordinals. The choice is
+    shared, so ``level`` and ``mode`` apply to every linked layer.
+
+    The matching values are resolved from a layer's inline GeoJSON. A layer
+    without inline features is linked unresolved: the app resolves it once it
+    loads the layer's features (a local file re-read on open), and a layer the
+    app holds no features for (vector tiles) is not narrowed.
+
+    Args:
+        project: The project dict (mutated in place).
+        ref: A layer id or display name.
+        field: The feature property holding the floor, e.g. ``"level"``;
+            ``None`` unlinks the layer.
+        level: The floor to show, e.g. ``"0"`` or ``-1``. ``None`` keeps the
+            floor the picker already shows (a layer linked later joins it, as
+            in the app); with ``mode="all"`` it shows every floor.
+        mode: ``"only"`` (the default for a level), ``"below"``, or ``"all"``.
+
+    Returns:
+        A summary of the layer with its ``levelFilter`` (or ``None``).
+
+    Raises:
+        ValueError: If the reference does not resolve to exactly one layer, or
+            the field, level or mode is invalid.
+    """
+    layer = find_layer(project, ref)
+    if field is None:
+        layer.pop("levelFilter", None)
+        return {**layer_summary(layer), "levelFilter": None}
+    layers = [item for item in project.get("layers", []) if isinstance(item, dict)]
+    if level is None and mode != "all":
+        # Keep the shared floor, as the app's Style panel does on linking; a
+        # given mode (e.g. "below", the app's "+ below") applies to it.
+        # The first link with a floor decides, the target's own included, as
+        # the app's currentLevelChoice does.
+        for item in layers:
+            link = item.get("levelFilter")
+            if (
+                isinstance(link, dict)
+                and link.get("mode") in ("only", "below")
+                and isinstance(link.get("level"), str)
+            ):
+                level, mode = link["level"], mode or link["mode"]
+                break
+    # Resolve every link first and assign them only once all succeed, so an
+    # invalid field, level or mode leaves the project untouched.
+    updates: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for item in layers:
+        if item is layer:
+            link_field: Any = field
+        else:
+            link = item.get("levelFilter")
+            # A hand-edited link without a usable field is left alone rather
+            # than blocking every floor change.
+            if not isinstance(link, dict) or not isinstance(link.get("field"), str):
+                continue
+            if not link["field"].strip():
+                continue
+            link_field = link["field"]
+        updates.append(
+            (
+                item,
+                _project.level_filter(link_field, level, mode=mode, features=_layer_features(item)),
+            )
+        )
+    for item, link in updates:
+        item["levelFilter"] = link
+    return {**layer_summary(layer), "levelFilter": layer.get("levelFilter")}
+
+
+def set_labels(
+    project: dict[str, Any],
+    ref: str,
+    field: str | None = None,
+    *,
+    expression: Any = None,
+    enabled: bool | None = None,
+    **options: Any,
+) -> dict[str, Any]:
+    """Label a vector layer's features from an attribute or an expression.
+
+    Unspecified options keep the layer's current label settings, so a call can
+    restyle labels without restating the field.
+
+    Args:
+        project: The project dict (mutated in place).
+        ref: A layer id or display name.
+        field: Property whose value becomes the label text.
+        expression: MapLibre expression (list or JSON string) for the label
+            text; overrides ``field``. ``""`` clears it.
+        enabled: ``False`` hides the labels but keeps their settings, ``True``
+            shows them; omitted, labels keep their current state (on for a
+            layer that had none).
+        **options: Label options; see :func:`geolibre.project.label_style`.
+
+    Returns:
+        The layer's labels object after the change.
+
+    Raises:
+        ValueError: If the reference does not resolve to exactly one layer, or
+            an option is invalid.
+    """
+    layer = find_layer(project, ref)
+    layer_id = str(layer.get("id", ""))
+    styles = project.get("styles")
+    top_level = styles.get(layer_id) if isinstance(styles, dict) else None
+    style = layer.get("style")
+    if not isinstance(style, dict):
+        style = copy.deepcopy(_project.DEFAULT_LAYER_STYLE)
+        layer["style"] = style
+    current = (
+        top_level.get("labels")
+        if isinstance(top_level, dict) and isinstance(top_level.get("labels"), dict)
+        else style.get("labels")
+    )
+    # A freshly created layer carries an untouched DEFAULT_LABEL_STYLE
+    # (`enabled: False`, empty `field`/`expression`, default styling). Treat
+    # that untouched default as "no prior labels" when enabling or supplying a
+    # field/expression so `set_labels(proj, ref, "name")` enables labels
+    # automatically, while preserving explicitly configured hidden labels
+    # (e.g. `set_labels(proj, ref, enabled=False, size=20)`).
+    if isinstance(current, dict) and current == _project.DEFAULT_LABEL_STYLE:
+        if not (enabled is None and field is None and expression is None and options):
+            current = None
+    labels = _project.label_style(
+        field,
+        expression=expression,
+        enabled=enabled,
+        base=current if isinstance(current, dict) else None,
+        **options,
+    )
+    style["labels"] = labels
+    if isinstance(top_level, dict):
+        top_level["labels"] = copy.deepcopy(labels)
+    return copy.deepcopy(labels)
+
+
+def set_plugin_state(
+    project: dict[str, Any],
+    plugin_id: str,
+    state: Any = None,
+    *,
+    position: str | None = None,
+    activate: bool = True,
+    allow_unknown: bool = False,
+    clear: bool = False,
+) -> dict[str, Any]:
+    """Store a plugin's saved state in the project, the way the app saves it.
+
+    The blob is opaque to GeoLibre: each plugin reads its own shape in
+    ``applyProjectState`` (for example the Time Slider's timeline config). The
+    swipe, legend and colorbar have dedicated, validated builders --
+    :func:`add_swipe`, :func:`add_legend`, :func:`add_colorbar` -- and are the
+    better choice for those.
+
+    Args:
+        project: The project dict (mutated in place).
+        plugin_id: A built-in plugin id from
+            :data:`geolibre.project.PLUGIN_STATE_IDS`, or an external plugin's
+            id with ``allow_unknown=True``.
+        state: The plugin's settings blob; must be plain JSON. ``None``
+            keeps the stored settings, so ``position``/``activate`` can be
+            changed without resending them.
+        position: Optional control corner, one of :data:`CONTROL_POSITIONS`.
+        activate: Add the plugin to ``activePluginIds`` so it starts active.
+        allow_unknown: Accept an id that is not a built-in plugin with saved
+            state (an external plugin loaded from a manifest URL).
+        clear: Remove the stored settings and nothing else (``state``,
+            ``position`` and ``activate`` are then not applied, so clearing
+            cannot switch the plugin on).
+
+    Returns:
+        ``{"pluginId", "active", "position", "state"}`` as now stored.
+
+    Raises:
+        ValueError: If the id is unknown (and not allowed), the position is
+            invalid, the state is not plain JSON, or ``clear`` is combined
+            with a ``state``.
+    """
+    if clear and state is not None:
+        raise ValueError("pass either a state or clear=True, not both")
+    if not isinstance(plugin_id, str) or not plugin_id.strip():
+        raise ValueError("plugin_id must be a non-empty string")
+    plugin_id = plugin_id.strip()
+    if plugin_id not in _project.PLUGIN_STATE_IDS and not allow_unknown:
+        raise ValueError(
+            f"{plugin_id!r} is not a built-in plugin that saves project state. "
+            f"Known ids: {', '.join(sorted(_project.PLUGIN_STATE_IDS))}. "
+            "For an external plugin, pass allow_unknown=True."
+        )
+    if position is not None and position not in CONTROL_POSITIONS:
+        raise ValueError(f"position must be one of {sorted(CONTROL_POSITIONS)}, got {position!r}")
+    plugins = _project.ensure_plugins_block(project)
+    if clear:
+        # Clearing is only that: activation and the corner are left alone, so
+        # wiping a plugin's settings cannot switch it on as a side effect.
+        plugins["settings"].pop(plugin_id, None)
+    elif state is None:
+        # Reposition or (de)activate without touching the stored settings.
+        if activate and plugin_id not in plugins["activePluginIds"]:
+            plugins["activePluginIds"].append(plugin_id)
+        elif not activate:
+            plugins["activePluginIds"] = [
+                pid for pid in plugins["activePluginIds"] if pid != plugin_id
+            ]
+        if position is not None:
+            plugins["mapControlPositions"][plugin_id] = position
+    else:
+        _project.set_plugin_state(
+            project,
+            plugin_id,
+            _project.json_compatible(state, "state"),
+            position=position,
+            activate=activate,
+        )
+    return {
+        "pluginId": plugin_id,
+        "active": plugin_id in plugins["activePluginIds"],
+        "position": plugins["mapControlPositions"].get(plugin_id),
+        "state": copy.deepcopy(plugins["settings"].get(plugin_id)),
+    }
+
+
+# -- story maps ----------------------------------------------------------------
+
+
+def _story_map(project: dict[str, Any]) -> dict[str, Any]:
+    """Return the project's story map, creating a default one when absent.
+
+    Args:
+        project: The project dict (mutated in place when a story is created).
+
+    Returns:
+        The live ``storymap`` dict, with every ``StoryMap`` key present.
+    """
+    story = project.get("storymap")
+    if not isinstance(story, dict):
+        story = copy.deepcopy(_project.DEFAULT_STORY_MAP)
+        project["storymap"] = story
+    for key, value in _project.DEFAULT_STORY_MAP.items():
+        story.setdefault(key, copy.deepcopy(value))
+    chapters = story["chapters"]
+    story["chapters"] = (
+        [chapter for chapter in chapters if isinstance(chapter, dict)]
+        if isinstance(chapters, list)
+        else []
+    )
+    return story
+
+
+def _story_summary(story: dict[str, Any]) -> dict[str, Any]:
+    """Summarize a story map: its settings plus one line per chapter.
+
+    Args:
+        story: A ``storymap`` dict.
+
+    Returns:
+        The settings with ``chapters`` reduced to ``{"id", "title"}`` entries.
+    """
+    return {
+        **{key: value for key, value in story.items() if key != "chapters"},
+        "chapters": [
+            {"id": chapter.get("id"), "title": chapter.get("title")}
+            for chapter in story["chapters"]
+            if isinstance(chapter, dict)
+        ],
+    }
+
+
+def find_story_chapter(project: dict[str, Any], ref: str | int) -> int:
+    """Resolve a story chapter by id, title, or 0-based position.
+
+    Args:
+        project: The project dict.
+        ref: A chapter id, a chapter title (exact, then case-insensitive), or
+            an integer index.
+
+    Returns:
+        The chapter's index in ``storymap.chapters``.
+
+    Raises:
+        ValueError: If nothing matches, or a title matches several chapters.
+    """
+    story = project.get("storymap")
+    chapters = story.get("chapters") if isinstance(story, dict) else None
+    chapters = [c for c in chapters if isinstance(c, dict)] if isinstance(chapters, list) else []
+    if isinstance(ref, int) and not isinstance(ref, bool):
+        if -len(chapters) <= ref < len(chapters):
+            return ref % len(chapters)
+        raise ValueError(f"No chapter at index {ref}; the story has {len(chapters)} chapter(s)")
+    for index, chapter in enumerate(chapters):
+        if chapter.get("id") == ref:
+            return index
+    for match in (
+        lambda chapter: chapter.get("title") == ref,
+        lambda chapter: str(chapter.get("title", "")).casefold() == str(ref).casefold(),
+    ):
+        hits = [index for index, chapter in enumerate(chapters) if match(chapter)]
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            raise ValueError(f"{len(hits)} chapters are titled {ref!r}; reference one by id")
+    known = ", ".join(repr(chapter.get("title")) for chapter in chapters) or "none"
+    raise ValueError(f"No chapter matches {ref!r}. Chapters: {known}")
+
+
+def set_story_map(project: dict[str, Any], **settings: Any) -> dict[str, Any]:
+    """Set the story map's title block and presentation settings.
+
+    Args:
+        project: The project dict (mutated in place).
+        **settings: Any of :data:`geolibre.project.STORY_SETTING_NAMES` --
+            ``title``, ``subtitle``, ``byline``, ``footer``, ``theme``
+            (``"light"``/``"dark"``), ``show_markers``, ``marker_color``,
+            ``inset``, ``inset_position``, ``hide_chapter_nav``,
+            ``start_slide`` and ``end_slide`` (``"none"``, ``"blank"``,
+            ``"black"``, ``"global"``, ``"adjacent"``).
+
+    Returns:
+        A summary of the story map (settings plus chapter ids and titles).
+
+    Raises:
+        ValueError: If a setting is unknown or invalid.
+    """
+    updates = _project.story_map_settings(**settings)
+    story = _story_map(project)
+    story.update(updates)
+    return _story_summary(story)
+
+
+def _resolve_opacity_layers(project: dict[str, Any], entries: Any) -> Any:
+    """Resolve the layer references in chapter opacity changes to layer ids.
+
+    Args:
+        project: The project dict.
+        entries: ``None`` or a list of opacity-change mappings.
+
+    Returns:
+        The entries with ``layer`` replaced by the resolved ``layerId``.
+
+    Raises:
+        ValueError: If a layer reference does not resolve.
+    """
+    if not isinstance(entries, (list, tuple)):
+        return entries
+    resolved = []
+    for entry in entries:
+        if isinstance(entry, dict):
+            ref = entry.get("layerId", entry.get("layer_id", entry.get("layer")))
+            if isinstance(ref, str) and ref:
+                entry = {
+                    **{k: v for k, v in entry.items() if k not in ("layer", "layer_id")},
+                    "layerId": str(find_layer(project, ref)["id"]),
+                }
+        resolved.append(entry)
+    return resolved
+
+
+def add_story_chapter(
+    project: dict[str, Any],
+    title: str,
+    *,
+    description: str = "",
+    center: Iterable[float] | None = None,
+    zoom: float | None = None,
+    pitch: float | None = None,
+    bearing: float | None = None,
+    image: str | None = None,
+    alignment: str = "left",
+    hidden: bool = False,
+    map_animation: str = "flyTo",
+    rotate_animation: bool = False,
+    on_enter: Any = None,
+    on_exit: Any = None,
+    index: int | None = None,
+    chapter_id: str | None = None,
+) -> dict[str, Any]:
+    """Add a chapter to the project's story map (Project -> Story Map).
+
+    A camera value left out is taken from the project's saved view, the way
+    the app's **Add chapter** button captures the current map.
+
+    Args:
+        project: The project dict (mutated in place).
+        title: Chapter heading.
+        description: Chapter body text.
+        center: Camera target ``[lng, lat]``.
+        zoom: Camera zoom, 0-24.
+        pitch: Camera tilt in degrees, 0-85.
+        bearing: Camera rotation in degrees.
+        image: Optional image URL shown in the chapter panel.
+        alignment: ``"left"``, ``"center"``, ``"right"``, or ``"full"``.
+        hidden: Hide the text panel while still moving the map.
+        map_animation: ``"flyTo"``, ``"easeTo"``, or ``"jumpTo"``.
+        rotate_animation: Slowly rotate the camera once the move settles.
+        on_enter: Layer opacity changes on entering, as ``{"layer": <id or
+            name>, "opacity": 0-1, "duration": ms}`` entries.
+        on_exit: Layer opacity changes on leaving, in the same form.
+        index: Position to insert at (clamped); appended when omitted.
+        chapter_id: Explicit chapter id; a UUID by default.
+
+    Returns:
+        The chapter that was added.
+
+    Raises:
+        ValueError: If a value is invalid, a layer reference does not resolve,
+            or ``chapter_id`` is already used.
+    """
+    view = project.get("mapView") if isinstance(project.get("mapView"), dict) else {}
+    view_center = view.get("center") or [0, 0]
+    chapter = _project.story_chapter(
+        title,
+        center=list(center) if center is not None else list(view_center),
+        zoom=zoom if zoom is not None else view.get("zoom", 2),
+        pitch=pitch if pitch is not None else view.get("pitch", 0),
+        bearing=bearing if bearing is not None else view.get("bearing", 0),
+        description=description,
+        image=image,
+        alignment=alignment,
+        hidden=hidden,
+        map_animation=map_animation,
+        rotate_animation=rotate_animation,
+        on_enter=_resolve_opacity_layers(project, on_enter),
+        on_exit=_resolve_opacity_layers(project, on_exit),
+        chapter_id=chapter_id,
+    )
+    story = _story_map(project)
+    chapters = story["chapters"]
+    if any(isinstance(c, dict) and c.get("id") == chapter["id"] for c in chapters):
+        raise ValueError(f"a chapter with id {chapter['id']!r} already exists")
+    position = len(chapters) if index is None else max(0, min(len(chapters), int(index)))
+    chapters.insert(position, chapter)
+    return copy.deepcopy(chapter)
+
+
+def remove_story_chapter(project: dict[str, Any], ref: str | int) -> dict[str, Any]:
+    """Remove a story chapter by id, title, or index.
+
+    Args:
+        project: The project dict (mutated in place).
+        ref: A chapter id, title, or 0-based index.
+
+    Returns:
+        A summary of the story map after the removal.
+
+    Raises:
+        ValueError: If the reference does not resolve to exactly one chapter.
+    """
+    story = _story_map(project)
+    story["chapters"].pop(find_story_chapter(project, ref))
+    return _story_summary(story)
+
+
+def move_story_chapter(project: dict[str, Any], ref: str | int, index: int) -> dict[str, Any]:
+    """Move a story chapter to a new position.
+
+    Args:
+        project: The project dict (mutated in place).
+        ref: A chapter id, title, or 0-based index.
+        index: The destination position (clamped to the chapter list).
+
+    Returns:
+        A summary of the story map after the move.
+
+    Raises:
+        ValueError: If the reference does not resolve to exactly one chapter.
+    """
+    story = _story_map(project)
+    chapter = story["chapters"].pop(find_story_chapter(project, ref))
+    destination = max(0, min(len(story["chapters"]), int(index)))
+    story["chapters"].insert(destination, chapter)
+    return _story_summary(story)
+
+
+# -- bookmarks ------------------------------------------------------------------
+
+
+def _bookmark_lists(project: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return the project's bookmark and folder lists, creating them if absent.
+
+    Args:
+        project: The project dict (mutated in place when a list is created).
+
+    Returns:
+        The live ``bookmarks`` and ``bookmarkGroups`` lists.
+    """
+    lists = []
+    for key in ("bookmarks", "bookmarkGroups"):
+        value = project.get(key)
+        if not isinstance(value, list):
+            value = []
+            project[key] = value
+        lists.append(value)
+    return lists[0], lists[1]
+
+
+def _drop_empty_bookmark_lists(project: dict[str, Any]) -> None:
+    """Remove empty bookmark lists, as the app omits them when saving."""
+    for key in ("bookmarks", "bookmarkGroups"):
+        if project.get(key) == []:
+            del project[key]
+
+
+def bookmark_summary(project: dict[str, Any]) -> list[dict[str, Any]]:
+    """List the project's bookmarks with the name of the folder each is in.
+
+    Args:
+        project: The project dict.
+
+    Returns:
+        ``{"id", "name", "folder"}`` entries in panel order.
+    """
+    folders = {
+        folder.get("id"): folder.get("name")
+        for folder in project.get("bookmarkGroups") or []
+        if isinstance(folder, dict)
+    }
+    return [
+        {
+            "id": entry.get("id"),
+            "name": entry.get("name"),
+            "folder": folders.get(entry.get("groupId")),
+        }
+        for entry in project.get("bookmarks") or []
+        if isinstance(entry, dict)
+    ]
+
+
+def find_bookmark(project: dict[str, Any], ref: str | int) -> int:
+    """Resolve a bookmark by id, name, or 0-based position.
+
+    Args:
+        project: The project dict.
+        ref: A bookmark id, a bookmark name (exact, then case-insensitive), or
+            an integer index.
+
+    Returns:
+        The bookmark's index in ``bookmarks``.
+
+    Raises:
+        ValueError: If nothing matches, or a name matches several bookmarks.
+    """
+    entries = [entry for entry in project.get("bookmarks") or [] if isinstance(entry, dict)]
+    if isinstance(ref, int) and not isinstance(ref, bool):
+        if 0 <= ref < len(entries):
+            return ref
+        raise ValueError(f"bookmark index {ref} is out of range (0-{len(entries) - 1})")
+    text = str(ref)
+    for index, entry in enumerate(entries):
+        if entry.get("id") == text:
+            return index
+    for matcher in (lambda name: name == text, lambda name: name.lower() == text.lower()):
+        matches = [i for i, entry in enumerate(entries) if matcher(str(entry.get("name", "")))]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise ValueError(f"several bookmarks are named {text!r}; use the id")
+    raise ValueError(f"no bookmark matches {text!r}")
+
+
+def add_bookmark(
+    project: dict[str, Any],
+    name: str,
+    *,
+    center: Iterable[float] | None = None,
+    zoom: float | None = None,
+    pitch: float | None = None,
+    bearing: float | None = None,
+    folder: str | None = None,
+    visible_layers: Iterable[str] | None = None,
+    bookmark_id: str | None = None,
+    created_at: int | None = None,
+) -> dict[str, Any]:
+    """Add a saved map view to the project's Bookmarks panel.
+
+    A camera value left out is taken from the project's saved view, the way
+    the panel's **Add** button captures the current map.
+
+    Args:
+        project: The project dict (mutated in place).
+        name: Bookmark name.
+        center: Camera target ``[lng, lat]``.
+        zoom: Camera zoom, 0-24.
+        pitch: Camera tilt in degrees, 0-85.
+        bearing: Camera rotation in degrees.
+        folder: A folder id or name to file it under; a new name creates the
+            folder. Ungrouped when omitted.
+        visible_layers: Layers (ids or names) to show when the bookmark is
+            opened; the others are hidden. Omit to leave visibility alone.
+        bookmark_id: Explicit bookmark id; a UUID by default.
+        created_at: Creation time in milliseconds since the epoch; now by
+            default.
+
+    Returns:
+        The bookmark that was added.
+
+    Raises:
+        ValueError: If a value is invalid, a layer does not resolve,
+            ``bookmark_id`` is already used, or the project already holds
+            :data:`geolibre.project.MAX_BOOKMARKS` bookmarks.
+    """
+    existing = [b for b in project.get("bookmarks") or [] if isinstance(b, dict)]
+    if len(existing) >= _project.MAX_BOOKMARKS:
+        raise ValueError(
+            f"the project already has {len(existing)} bookmarks, the most the app keeps "
+            f"({_project.MAX_BOOKMARKS}); remove one first"
+        )
+    view = project.get("mapView") if isinstance(project.get("mapView"), dict) else {}
+    existing_folders = [f for f in project.get("bookmarkGroups") or [] if isinstance(f, dict)]
+    new_folder: dict[str, Any] | None = None
+    group_id: str | None = None
+    if folder is not None:
+        match = next((f for f in existing_folders if folder in (f.get("id"), f.get("name"))), None)
+        if match is None:
+            new_folder = match = _project.bookmark_folder(str(folder))
+        group_id = str(match["id"])
+    # Validate everything before touching the project, so a refused bookmark
+    # leaves it unchanged.
+    entry = _project.bookmark(
+        name,
+        center=list(center) if center is not None else list(view.get("center") or [0, 0]),
+        zoom=zoom if zoom is not None else view.get("zoom", 2),
+        pitch=pitch if pitch is not None else view.get("pitch", 0),
+        bearing=bearing if bearing is not None else view.get("bearing", 0),
+        group_id=group_id,
+        visible_layer_ids=(
+            resolve_layer_ids(project, visible_layers) if visible_layers is not None else None
+        ),
+        bookmark_id=bookmark_id,
+        created_at=created_at,
+    )
+    if any(
+        isinstance(b, dict) and b.get("id") == entry["id"] for b in project.get("bookmarks") or []
+    ):
+        raise ValueError(f"a bookmark with id {entry['id']!r} already exists")
+    bookmarks, folders = _bookmark_lists(project)
+    if new_folder is not None:
+        folders.append(new_folder)
+    # The panel keeps a folder's bookmarks together: file a new member right
+    # after the folder's last one.
+    position = len(bookmarks)
+    if group_id is not None:
+        members = [
+            i
+            for i, b in enumerate(bookmarks)
+            if isinstance(b, dict) and b.get("groupId") == group_id
+        ]
+        if members:
+            position = members[-1] + 1
+    bookmarks.insert(position, entry)
+    _drop_empty_bookmark_lists(project)
+    return copy.deepcopy(entry)
+
+
+def remove_bookmark(project: dict[str, Any], ref: str | int) -> list[dict[str, Any]]:
+    """Remove a bookmark by id, name, or index.
+
+    Args:
+        project: The project dict (mutated in place).
+        ref: A bookmark id, name, or 0-based index.
+
+    Returns:
+        The remaining bookmarks, as :func:`bookmark_summary` lists them.
+
+    Raises:
+        ValueError: If the reference does not resolve to exactly one bookmark.
+    """
+    index = find_bookmark(project, ref)
+    bookmarks, _ = _bookmark_lists(project)
+    entries = [i for i, entry in enumerate(bookmarks) if isinstance(entry, dict)]
+    bookmarks.pop(entries[index])
+    _drop_empty_bookmark_lists(project)
+    return bookmark_summary(project)
+
+
+# -- layer groups --------------------------------------------------------------
+
+
+def _layer_groups(project: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return the project's ``layerGroups`` list, creating it when absent."""
+    groups = project.get("layerGroups")
+    if not isinstance(groups, list):
+        groups = []
+        project["layerGroups"] = groups
+    return groups
+
+
+def _drop_empty_layer_groups(project: dict[str, Any]) -> None:
+    """Remove an empty ``layerGroups`` list, as the app omits it when saving."""
+    if project.get("layerGroups") == []:
+        del project["layerGroups"]
+
+
+def layer_group_summary(project: dict[str, Any]) -> list[dict[str, Any]]:
+    """List the project's layer groups with their member layer ids.
+
+    Args:
+        project: The project dict.
+
+    Returns:
+        ``{"id", "name", "parentId", "visible", "opacity", "layerIds"}`` entries
+        in panel order.
+    """
+    members: dict[str, list[str]] = {}
+    for layer in layers_of(project):
+        if isinstance(layer, dict) and isinstance(layer.get("groupId"), str):
+            members.setdefault(layer["groupId"], []).append(str(layer.get("id")))
+    return [
+        {
+            "id": group.get("id"),
+            "name": group.get("name"),
+            "parentId": group.get("parentId"),
+            "visible": group.get("visible", True),
+            "opacity": group.get("opacity", 1),
+            "layerIds": members.get(str(group.get("id")), []),
+        }
+        for group in project.get("layerGroups") or []
+        if isinstance(group, dict)
+    ]
+
+
+def find_layer_group(project: dict[str, Any], ref: str) -> dict[str, Any]:
+    """Resolve a layer group by id or name.
+
+    Args:
+        project: The project dict.
+        ref: A group id, or a group name (exact, then case-insensitive).
+
+    Returns:
+        The matching group dict (the live object).
+
+    Raises:
+        ValueError: If nothing matches, or a name matches several groups.
+    """
+    groups = [group for group in project.get("layerGroups") or [] if isinstance(group, dict)]
+    text = str(ref)
+    for group in groups:
+        if group.get("id") == text:
+            return group
+    for matcher in (lambda name: name == text, lambda name: name.casefold() == text.casefold()):
+        matches = [group for group in groups if matcher(str(group.get("name", "")))]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise ValueError(f"several layer groups are named {text!r}; use the id")
+    raise ValueError(f"no layer group matches {text!r}")
+
+
+def _keep_group_contiguous(project: dict[str, Any], group_id: str) -> None:
+    """Move a group's member layers next to each other, at the first member.
+
+    The app does the same on load (``normalizeGroupContiguity``); doing it here
+    keeps the saved draw order the one the user will see.
+    """
+    layers = layers_of(project)
+    members = [
+        layer for layer in layers if isinstance(layer, dict) and layer.get("groupId") == group_id
+    ]
+    if len(members) < 2:
+        return
+    member_ids = {id(layer) for layer in members}
+    first = next(i for i, layer in enumerate(layers) if id(layer) in member_ids)
+    others = [layer for layer in layers if id(layer) not in member_ids]
+    # Every layer before the first member is a non-member, so the members go
+    # back in right after those.
+    layers[:] = others[:first] + members + others[first:]
+
+
+def set_layer_group(
+    project: dict[str, Any], layers: Iterable[str], group: str | None
+) -> list[dict[str, Any]]:
+    """Move layers into a group, or out of every group.
+
+    Args:
+        project: The project dict (mutated in place).
+        layers: Layer ids or names.
+        group: A group id or name, or None to ungroup the layers.
+
+    Returns:
+        The project's groups, as :func:`layer_group_summary` lists them.
+
+    Raises:
+        ValueError: If a layer or the group does not resolve.
+    """
+    targets = [find_layer(project, str(ref)) for ref in layers]
+    group_id = str(find_layer_group(project, group)["id"]) if group is not None else None
+    for layer in targets:
+        if group_id is None:
+            layer.pop("groupId", None)
+        else:
+            layer["groupId"] = group_id
+    # Normalize all groups in first-member order, as the app does on load.
+    group_ids = dict.fromkeys(
+        layer["groupId"]
+        for layer in layers_of(project)
+        if isinstance(layer, dict) and layer.get("groupId")
+    )
+    for affected_group in group_ids:
+        _keep_group_contiguous(project, affected_group)
+    return layer_group_summary(project)
+
+
+def add_layer_group(
+    project: dict[str, Any],
+    name: str,
+    *,
+    parent: str | None = None,
+    layers: Iterable[str] | None = None,
+    collapsed: bool = False,
+    visible: bool = True,
+    opacity: float = 1.0,
+    group_id: str | None = None,
+) -> dict[str, Any]:
+    """Add a group (folder) to the Layers panel.
+
+    Args:
+        project: The project dict (mutated in place).
+        name: Group name.
+        parent: A group id or name to nest this group in.
+        layers: Layer ids or names to move into the new group.
+        collapsed: Start collapsed in the panel.
+        visible: Group visibility, ANDed with each member's own.
+        opacity: Group opacity in [0, 1], multiplied into each member's.
+        group_id: Explicit group id; a UUID by default.
+
+    Returns:
+        The new group, with its member ``layerIds``.
+
+    Raises:
+        ValueError: If a value is invalid, the id is taken, or a reference does
+            not resolve.
+    """
+    parent_id = str(find_layer_group(project, parent)["id"]) if parent is not None else None
+    group = _project.layer_group(
+        name,
+        parent_id=parent_id,
+        collapsed=collapsed,
+        visible=visible,
+        opacity=opacity,
+        group_id=group_id,
+    )
+    if any(
+        isinstance(existing, dict) and existing.get("id") == group["id"]
+        for existing in project.get("layerGroups") or []
+    ):
+        raise ValueError(f"a layer group with id {group['id']!r} already exists")
+    # Resolve the layers before adding the group so a bad reference leaves the
+    # project unchanged.
+    targets = [str(find_layer(project, str(ref))["id"]) for ref in layers or []]
+    _layer_groups(project).append(group)
+    if targets:
+        set_layer_group(project, targets, group["id"])
+    return next(entry for entry in layer_group_summary(project) if entry["id"] == group["id"])
+
+
+def remove_layer_group(project: dict[str, Any], ref: str) -> list[dict[str, Any]]:
+    """Remove a layer group, keeping its layers and subgroups.
+
+    Member layers and child groups move up to the removed group's parent (the
+    panel root when it had none), as the Layers panel's ungroup does.
+
+    Args:
+        project: The project dict (mutated in place).
+        ref: A group id or name.
+
+    Returns:
+        The remaining groups, as :func:`layer_group_summary` lists them.
+
+    Raises:
+        ValueError: If the reference does not resolve to exactly one group.
+    """
+    group = find_layer_group(project, ref)
+    group_id = str(group["id"])
+    parent_id = group.get("parentId")
+    for layer in layers_of(project):
+        if isinstance(layer, dict) and layer.get("groupId") == group_id:
+            if parent_id:
+                layer["groupId"] = parent_id
+            else:
+                layer.pop("groupId", None)
+    groups = _layer_groups(project)
+    for other in groups:
+        if isinstance(other, dict) and other.get("parentId") == group_id:
+            if parent_id:
+                other["parentId"] = parent_id
+            else:
+                other.pop("parentId", None)
+    groups[:] = [entry for entry in groups if entry is not group]
+    if parent_id:
+        _keep_group_contiguous(project, str(parent_id))
+    _drop_empty_layer_groups(project)
+    return layer_group_summary(project)
+
+
+# -- dashboards ----------------------------------------------------------------
+
+
+def dashboard_summary(project: dict[str, Any]) -> dict[str, Any]:
+    """Describe the project's Dashboard panel.
+
+    Args:
+        project: The project dict.
+
+    Returns:
+        ``{"columns", "widgets"}``, the widgets as stored.
+    """
+    columns = project.get("dashboardColumns")
+    return {
+        "columns": columns
+        if isinstance(columns, int) and not isinstance(columns, bool)
+        else _project.DEFAULT_DASHBOARD_COLUMNS,
+        "widgets": copy.deepcopy(
+            [widget for widget in project.get("widgets") or [] if isinstance(widget, dict)]
+        ),
+    }
+
+
+def add_dashboard_widget(
+    project: dict[str, Any],
+    layer: str,
+    widget_type: str,
+    *,
+    widget_id: str | None = None,
+    **options: Any,
+) -> dict[str, Any]:
+    """Add a chart, indicator, selector, or list widget to the Dashboard panel.
+
+    Args:
+        project: The project dict (mutated in place).
+        layer: Id or name of the layer the widget reads.
+        widget_type: One of :data:`geolibre.project.DASHBOARD_WIDGET_TYPES`.
+        widget_id: Explicit widget id; a UUID by default.
+        **options: Widget options; see :func:`geolibre.project.dashboard_widget`.
+
+    Returns:
+        The widget that was added.
+
+    Raises:
+        ValueError: If the layer does not resolve, an option is invalid, or the
+            id is taken.
+    """
+    layer_id = str(find_layer(project, layer)["id"])
+    widget = _project.dashboard_widget(layer_id, widget_type, widget_id=widget_id, **options)
+    widgets = project.get("widgets")
+    if not isinstance(widgets, list):
+        widgets = []
+        project["widgets"] = widgets
+    if any(isinstance(entry, dict) and entry.get("id") == widget["id"] for entry in widgets):
+        raise ValueError(f"a dashboard widget with id {widget['id']!r} already exists")
+    widgets.append(widget)
+    return copy.deepcopy(widget)
+
+
+def remove_dashboard_widget(project: dict[str, Any], ref: str | int) -> dict[str, Any]:
+    """Remove a dashboard widget by id, title, or 0-based position.
+
+    Args:
+        project: The project dict (mutated in place).
+        ref: A widget id, a widget title, or an index.
+
+    Returns:
+        The dashboard after the removal, as :func:`dashboard_summary` gives it.
+
+    Raises:
+        ValueError: If the reference does not resolve to exactly one widget.
+    """
+    widgets = [widget for widget in project.get("widgets") or [] if isinstance(widget, dict)]
+    if isinstance(ref, int) and not isinstance(ref, bool):
+        if not 0 <= ref < len(widgets):
+            raise ValueError(f"widget index {ref} is out of range")
+        target = widgets[ref]
+    else:
+        text = str(ref)
+        matches = [widget for widget in widgets if widget.get("id") == text] or [
+            widget for widget in widgets if widget.get("title") == text
+        ]
+        if not matches:
+            raise ValueError(f"no dashboard widget matches {text!r}")
+        if len(matches) > 1:
+            raise ValueError(f"several dashboard widgets are titled {text!r}; use the id")
+        target = matches[0]
+    project["widgets"] = [widget for widget in project.get("widgets") or [] if widget is not target]
+    if not project["widgets"]:
+        del project["widgets"]
+    return dashboard_summary(project)
+
+
+def set_dashboard_columns(project: dict[str, Any], columns: int) -> dict[str, Any]:
+    """Set how many columns the Dashboard panel lays its widgets out in.
+
+    Args:
+        project: The project dict (mutated in place).
+        columns: An integer from 1 to 6.
+
+    Returns:
+        The dashboard, as :func:`dashboard_summary` gives it.
+
+    Raises:
+        ValueError: If ``columns`` is out of range.
+    """
+    low, high = _project.MIN_DASHBOARD_COLUMNS, _project.MAX_DASHBOARD_COLUMNS
+    if isinstance(columns, bool) or not isinstance(columns, int) or not low <= columns <= high:
+        raise ValueError(f"columns must be an integer from {low} to {high}, got {columns!r}")
+    project["dashboardColumns"] = columns
+    return dashboard_summary(project)
+
+
+# -- print layout --------------------------------------------------------------
+
+
+def set_print_layout(
+    project: dict[str, Any], *, reset: bool = False, **settings: Any
+) -> dict[str, Any]:
+    """Change the project's Print Layout composer settings.
+
+    Only the settings passed are changed; the app fills every other one from
+    its defaults when the project opens. ``element_offsets`` merges by element
+    name; each supplied element replaces that element's offset record. Use
+    ``reset=True`` to discard all previously stored settings.
+    Layer settings (``table_layer_id``,
+    ``chart_layer_id``, ``atlas_layer_id``) take a layer id or name.
+
+    Args:
+        project: The project dict (mutated in place).
+        reset: Start from the defaults instead of the stored settings.
+        **settings: Settings in ``snake_case`` or ``camelCase``; see
+            :func:`geolibre.project.print_layout_settings`.
+
+    Returns:
+        The stored ``printLayout`` settings (only those that differ from the
+        app's defaults are listed by the app, but every stored key is kept).
+
+    Raises:
+        ValueError: If a setting is unknown, its value is invalid, or a layer
+            does not resolve.
+    """
+    validated = _project.print_layout_settings(**settings)
+    for key in _project.PRINT_LAYOUT_LAYER_FIELDS:
+        value = validated.get(key)
+        if isinstance(value, str) and value:
+            validated[key] = str(find_layer(project, value)["id"])
+    current = project.get("printLayout")
+    stored = {} if reset or not isinstance(current, dict) else current
+    if "elementOffsets" in validated and not reset:
+        offsets = stored.get("elementOffsets")
+        validated["elementOffsets"] = {
+            **(offsets if isinstance(offsets, dict) else {}),
+            **validated["elementOffsets"],
+        }
+    stored.update(validated)
+    interval = stored.get("gridInterval", 0)
+    if (
+        stored.get("gridType") == "mgrs"
+        and not isinstance(interval, bool)
+        and isinstance(interval, (int, float))
+        and 0 < interval <= 10000000
+    ):
+        stored["gridInterval"] = math.ceil(interval / 1000) * 1000
+    if stored:
+        project["printLayout"] = stored
+    else:
+        project.pop("printLayout", None)
+    return copy.deepcopy(stored)
+
+
+def _drop_dashboard_and_print_references(project: dict[str, Any], layer_id: str) -> None:
+    """Drop dashboard widgets and Print Layout blocks bound to a removed layer.
+
+    Mirrors ``applyProjectToStore`` (widgets) and
+    ``scrubPrintLayoutForRemovedLayers`` (print blocks).
+    """
+    widgets = project.get("widgets")
+    if isinstance(widgets, list):
+        kept = [
+            widget
+            for widget in widgets
+            if not (isinstance(widget, dict) and widget.get("layerId") == layer_id)
+        ]
+        if kept:
+            project["widgets"] = kept
+        else:
+            del project["widgets"]
+    layout = project.get("printLayout")
+    if isinstance(layout, dict):
+        for key, flag in (
+            ("tableLayerId", "showDataTable"),
+            ("chartLayerId", "showDataChart"),
+            ("atlasLayerId", "atlasEnabled"),
+        ):
+            if layout.get(key) == layer_id:
+                layout[key] = ""
+                layout[flag] = False

@@ -1,31 +1,32 @@
+import { builtInPluginMetadata } from "@geolibre/plugins/builtin-plugin-metadata";
+import {
+  EFFECTS_PLUGIN_ID,
+  LAYER_CONTROL_PLUGIN_ID,
+  DIRECTIONS_PLUGIN_ID,
+  GRATICULE_PLUGIN_ID,
+  REVERSE_GEOCODE_PLUGIN_ID,
+  ROUTE_ANIMATION_PLUGIN_ID,
+  SUN_PLUGIN_ID,
+  FLIGHT_SIMULATOR_PLUGIN_ID,
+} from "@geolibre/plugins/plugin-ids";
 import { useAppStore } from "@geolibre/core";
-import { TERRAIN_SETTINGS_EVENT } from "@geolibre/map";
+import { rendererCapabilities, TERRAIN_SETTINGS_EVENT } from "@geolibre/map";
 import {
   DEFAULT_EFFECTS_SETTINGS,
-  type EffectsSettings,
-  getCloudsAnimationState,
-  getPrecipitationAnimationState,
   HALO_EXTENT_MAX,
   HALO_EXTENT_MIN,
   HALO_OPACITY_MAX,
   HALO_OPACITY_MIN,
-  flightSimulatorPlugin,
-  isPluginEngineSupported,
-  maplibreDirectionsPlugin,
-  maplibreEffectsPlugin,
-  maplibreGraticulePlugin,
-  maplibreReverseGeocodePlugin,
-  maplibreRouteAnimationPlugin,
-  maplibreSunPlugin,
-  setCloudsFrame,
-  setPrecipitationFrame,
-  subscribeClouds,
-  subscribePrecipitation,
-  toggleCloudsPlaying,
-  togglePrecipitationPlaying,
+} from "@geolibre/plugins/effects-settings";
+import {
+  type EffectsSettings,
   type WeatherAnimationState,
   type WeatherLayerController,
 } from "@geolibre/plugins";
+import { cloudsAnimation, precipitationAnimation } from "@geolibre/plugins/weather-animation";
+
+import { isPluginEngineSupported } from "@geolibre/plugins/runtime";
+
 import {
   Button,
   ColorField,
@@ -51,6 +52,7 @@ import { useTranslation } from "react-i18next";
 import type { ToolbarPanels } from "../../../hooks/useToolbarPanels";
 import { useDesktopSettingsStore } from "../../../hooks/useDesktopSettings";
 import { isMaptoolkitBasemapActive } from "../../../lib/maptoolkit-basemap";
+import { useNavigationTool } from "../../../lib/navigation/store";
 import { isMenuItemVisible } from "../../../lib/ui-profile";
 import {
   LOGO_CONTROL_IDS,
@@ -59,6 +61,8 @@ import {
   type ToolbarMapControl,
 } from "./constants";
 import { useMapCapabilities } from "../../../hooks/useMapCapabilities";
+import { ImageControlDialog } from "./ImageControlDialog";
+import { PluginMenuContributions } from "./PluginMenuContributions";
 
 /**
  * Controls-menu entries that write to the project rather than only changing
@@ -75,12 +79,14 @@ interface ControlsMenuProps {
   controlsVisible: Record<ToolbarMapControl, boolean>;
   panels: ToolbarPanels;
   effectsActive: boolean;
+  layerControlActive: boolean;
   directionsActive: boolean;
   reverseGeocodeActive: boolean;
   graticuleActive: boolean;
   cloudsActive: boolean;
   precipitationActive: boolean;
   onToggleMapControl: (control: ToolbarMapControl) => void;
+  onToggleLayerControl: () => void;
   onToggleEffects: () => void;
   getEffectsSettings: () => EffectsSettings;
   onPreviewEffectsSettings: (next: Partial<EffectsSettings>) => void;
@@ -111,12 +117,14 @@ export function ControlsMenu({
   controlsVisible,
   panels,
   effectsActive,
+  layerControlActive,
   directionsActive,
   reverseGeocodeActive,
   graticuleActive,
   cloudsActive,
   precipitationActive,
   onToggleMapControl,
+  onToggleLayerControl,
   onToggleEffects,
   getEffectsSettings,
   onPreviewEffectsSettings,
@@ -135,31 +143,46 @@ export function ControlsMenu({
   const { t } = useTranslation();
   const capabilities = useMapCapabilities();
   const primaryRenderer = useAppStore((s) => s.primaryRenderer);
-  const directionsSupported = isPluginEngineSupported(maplibreDirectionsPlugin, primaryRenderer);
+  const directionsSupported = isPluginEngineSupported(
+    builtInPluginMetadata(DIRECTIONS_PLUGIN_ID),
+    primaryRenderer,
+  );
   const reverseGeocodeSupported = isPluginEngineSupported(
-    maplibreReverseGeocodePlugin,
+    builtInPluginMetadata(REVERSE_GEOCODE_PLUGIN_ID),
     primaryRenderer,
   );
   const directionsDisabled = !directionsSupported && !directionsActive;
+  // Navigation draws MapLibre style layers, so it needs a MapLibre primary map.
+  const navigationSupported = rendererCapabilities(primaryRenderer).nativeMapInstance;
   // A plugin the live renderer does not support cannot activate, so its entry
   // is greyed with the reason rather than toggling nothing (or opening a panel
   // that stays empty). One already on stays reachable so it can be turned off.
   const unsupported = (plugin: Parameters<typeof isPluginEngineSupported>[0], active: boolean) =>
     !isPluginEngineSupported(plugin, primaryRenderer) && !active;
-  const sunDisabled = unsupported(maplibreSunPlugin, panels.sun.visible);
+  const layerControlDisabled = unsupported(
+    builtInPluginMetadata(LAYER_CONTROL_PLUGIN_ID),
+    layerControlActive,
+  );
+  const sunDisabled = unsupported(builtInPluginMetadata(SUN_PLUGIN_ID), panels.sun.visible);
   const routeAnimationDisabled = unsupported(
-    maplibreRouteAnimationPlugin,
+    builtInPluginMetadata(ROUTE_ANIMATION_PLUGIN_ID),
     panels.routeAnimation.visible,
   );
   const flightSimulatorDisabled = unsupported(
-    flightSimulatorPlugin,
+    builtInPluginMetadata(FLIGHT_SIMULATOR_PLUGIN_ID),
     panels.flightSimulator.visible,
   );
-  const graticuleDisabled = unsupported(maplibreGraticulePlugin, graticuleActive);
+  const graticuleDisabled = unsupported(
+    builtInPluginMetadata(GRATICULE_PLUGIN_ID),
+    graticuleActive,
+  );
   // The measure control draws its sketch through the MapLibre/Mapbox style
   // API, which the ArcGIS view has no equivalent of.
-  const measureDisabled = primaryRenderer === "arcgis" && !panels.measure.visible;
-  const effectsSupported = isPluginEngineSupported(maplibreEffectsPlugin, primaryRenderer);
+  const measureDisabled = !capabilities.measureTool && !panels.measure.visible;
+  const effectsSupported = isPluginEngineSupported(
+    builtInPluginMetadata(EFFECTS_PLUGIN_ID),
+    primaryRenderer,
+  );
   const reverseGeocodeDisabled = !reverseGeocodeSupported && !reverseGeocodeActive;
   const uiProfile = useDesktopSettingsStore((s) => s.desktopSettings.uiProfile);
   const show = (id: string) =>
@@ -208,6 +231,7 @@ export function ControlsMenu({
   // Whether the first group (built-in controls + atmosphere/routing toggles) has
   // any visible item, so the separator below it isn't left orphaned.
   const anyTopControls =
+    show("controls.layerControl") ||
     MAP_CONTROL_ITEMS.some((control) => show(`controls.mapControl.${control.id}`)) ||
     show("controls.atmosphereEffects") ||
     show("controls.clouds") ||
@@ -218,6 +242,7 @@ export function ControlsMenu({
     show("controls.routeAnimation") ||
     show("controls.flightSimulator") ||
     show("controls.directions") ||
+    show("controls.navigation") ||
     show("controls.reverseGeocode");
   // Whether the middle group (panels) has any visible item. The separator that
   // precedes the Field Collection / Record Tour group is gated on this so it
@@ -228,6 +253,7 @@ export function ControlsMenu({
     show("controls.colorbar") ||
     show("controls.legend") ||
     show("controls.html") ||
+    show("controls.image") ||
     show("controls.measure") ||
     show("controls.bookmark") ||
     show("controls.minimap") ||
@@ -235,6 +261,7 @@ export function ControlsMenu({
 
   return (
     <>
+      <ImageControlDialog panel={panels.image} />
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button
@@ -250,6 +277,17 @@ export function ControlsMenu({
         <DropdownMenuContent align="start">
           <DropdownMenuLabel>{t("toolbar.item.mapControls")}</DropdownMenuLabel>
           <DropdownMenuSeparator />
+          {show("controls.layerControl") && (
+            <DropdownMenuItem
+              disabled={layerControlDisabled}
+              className={REASON_ON_HOVER}
+              title={layerControlDisabled ? t("renderer.pluginUnsupported") : undefined}
+              onClick={onToggleLayerControl}
+            >
+              {t("toolbar.plugin.maplibre-layer-control")}
+              {layerControlActive ? " ✓" : ""}
+            </DropdownMenuItem>
+          )}
           {MAP_CONTROL_ITEMS.filter(
             (control) =>
               !LOGO_CONTROL_IDS.has(control.id) && show(`controls.mapControl.${control.id}`),
@@ -378,6 +416,20 @@ export function ControlsMenu({
               {directionsActive ? " ✓" : ""}
             </DropdownMenuItem>
           )}
+          {show("controls.navigation") && (
+            <DropdownMenuItem
+              disabled={!navigationSupported}
+              className={REASON_ON_HOVER}
+              title={
+                navigationSupported
+                  ? t("toolbar.item.navigationTooltip")
+                  : t("renderer.pluginUnsupported")
+              }
+              onClick={() => useNavigationTool.getState().openNavigation()}
+            >
+              {t("toolbar.item.navigation")}
+            </DropdownMenuItem>
+          )}
           {show("controls.reverseGeocode") && (
             <DropdownMenuItem
               disabled={reverseGeocodeDisabled}
@@ -416,6 +468,12 @@ export function ControlsMenu({
             <DropdownMenuItem onSelect={panels.html.toggle}>
               {t("toolbar.item.html")}
               {panels.html.visible ? " ✓" : ""}
+            </DropdownMenuItem>
+          )}
+          {show("controls.image") && (
+            <DropdownMenuItem onSelect={panels.image.toggle}>
+              {t("toolbar.item.image")}
+              {panels.image.visible ? " ✓" : ""}
             </DropdownMenuItem>
           )}
           {show("controls.measure") && (
@@ -476,6 +534,9 @@ export function ControlsMenu({
               {t("toolbar.item.recordVideo")}
             </DropdownMenuItem>
           )}
+          {/* Plugins are authoring chrome, hidden from the read-only viewer
+              like plugin-registered toolbar menus. */}
+          {!viewer && <PluginMenuContributions target="controls" />}
         </DropdownMenuContent>
       </DropdownMenu>
       <Dialog
@@ -703,6 +764,26 @@ function AtmosphereEffectsSubmenu({
           />
         </div>
         <DropdownMenuSeparator />
+        {(
+          [
+            ["showStars", "toolbar.atmosphere.showStars"],
+            ["showMilkyWay", "toolbar.atmosphere.showMilkyWay"],
+            ["showConstellations", "toolbar.atmosphere.showConstellations"],
+          ] as const
+        ).map(([key, label]) => (
+          <DropdownMenuItem
+            key={key}
+            onSelect={(e: Event) => {
+              e.preventDefault();
+              preview({ [key]: !settings[key] });
+              onCommit();
+            }}
+          >
+            {t(label)}
+            {settings[key] ? " ✓" : ""}
+          </DropdownMenuItem>
+        ))}
+        <DropdownMenuSeparator />
         <DropdownMenuItem
           // onSelect fires for mouse and keyboard alike. A discrete action:
           // preview the defaults, then commit immediately. preventDefault keeps
@@ -783,18 +864,8 @@ type WeatherControllerHandle = Pick<
 >;
 
 // Stable module-level controllers so each submenu's subscribe effect runs once.
-const CLOUDS_CONTROLLER: WeatherControllerHandle = {
-  getState: getCloudsAnimationState,
-  setFrame: setCloudsFrame,
-  togglePlaying: toggleCloudsPlaying,
-  subscribe: subscribeClouds,
-};
-const PRECIPITATION_CONTROLLER: WeatherControllerHandle = {
-  getState: getPrecipitationAnimationState,
-  setFrame: setPrecipitationFrame,
-  togglePlaying: togglePrecipitationPlaying,
-  subscribe: subscribePrecipitation,
-};
+const CLOUDS_CONTROLLER: WeatherControllerHandle = cloudsAnimation;
+const PRECIPITATION_CONTROLLER: WeatherControllerHandle = precipitationAnimation;
 
 interface WeatherLayerSubmenuProps {
   label: string;

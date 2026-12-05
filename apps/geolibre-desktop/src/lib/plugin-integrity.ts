@@ -18,12 +18,27 @@ const PIN_STORAGE_KEY = "geolibre.pluginBundlePins";
 export interface PluginBundleForHashing {
   entrySource: string;
   styleSource?: string | null;
+  manifest?: {
+    runtime?: string;
+    permissions?: unknown;
+  };
+}
+
+function canonicalizeJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalizeJson).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalizeJson(v)}`).join(",")}}`;
 }
 
 /**
- * Compute the hex SHA-256 of a plugin bundle's executable + style sources.
+ * Compute the hex SHA-256 of a plugin bundle's executable + style sources
+ * (plus canonicalized `runtime`/`permissions` when declared on the manifest so
+ * manifest privilege escalations cannot slip past a pinned bundle hash).
  *
- * @param bundle - The fetched entry source and optional style source.
+ * @param bundle - The fetched entry source, optional style source, and optional manifest metadata.
  * @returns The lowercase hex SHA-256 digest.
  */
 export async function computePluginBundleHash(bundle: PluginBundleForHashing): Promise<string> {
@@ -35,32 +50,64 @@ export async function computePluginBundleHash(bundle: PluginBundleForHashing): P
   // pinned hash, defeating change detection. Fixed-length digests have no such
   // boundary ambiguity.
   const encoder = new TextEncoder();
-  const [entryDigest, styleDigest] = await Promise.all([
+  const hasSecurityMeta =
+    bundle.manifest?.runtime !== undefined || bundle.manifest?.permissions !== undefined;
+  const digests = await Promise.all([
     crypto.subtle.digest("SHA-256", encoder.encode(bundle.entrySource)),
     crypto.subtle.digest("SHA-256", encoder.encode(bundle.styleSource ?? "")),
+    ...(hasSecurityMeta
+      ? [
+          crypto.subtle.digest(
+            "SHA-256",
+            encoder.encode(
+              canonicalizeJson({
+                runtime: bundle.manifest?.runtime ?? null,
+                permissions: bundle.manifest?.permissions ?? null,
+              }),
+            ),
+          ),
+        ]
+      : []),
   ]);
-  const combined = new Uint8Array([...new Uint8Array(entryDigest), ...new Uint8Array(styleDigest)]);
+  const combined = new Uint8Array(digests.flatMap((d) => Array.from(new Uint8Array(d))));
   const digest = await crypto.subtle.digest("SHA-256", combined);
   return Array.from(new Uint8Array(digest))
     .map((byte) => byte.toString(16).padStart(2, "0"))
     .join("");
 }
 
-function readPins(): Record<string, string> {
+interface PinRecord {
+  hash: string;
+  /** Manifest version at the time of pinning; absent on pins written before versions were recorded. */
+  version?: string;
+}
+
+function readPins(): Record<string, PinRecord> {
+  const pins: Record<string, PinRecord> = {};
   try {
     const raw = localStorage.getItem(PIN_STORAGE_KEY);
-    if (!raw) return {};
+    if (!raw) return pins;
     const parsed = JSON.parse(raw) as unknown;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, string>;
+      for (const [url, value] of Object.entries(parsed as Record<string, unknown>)) {
+        // Legacy pins are a bare hash string.
+        if (typeof value === "string") {
+          pins[url] = { hash: value };
+        } else if (value && typeof value === "object") {
+          const { hash, version } = value as Partial<PinRecord>;
+          if (typeof hash === "string") {
+            pins[url] = typeof version === "string" ? { hash, version } : { hash };
+          }
+        }
+      }
     }
   } catch {
     // Malformed or unavailable storage: treat as no pins.
   }
-  return {};
+  return pins;
 }
 
-function writePins(pins: Record<string, string>): void {
+function writePins(pins: Record<string, PinRecord>): void {
   try {
     localStorage.setItem(PIN_STORAGE_KEY, JSON.stringify(pins));
   } catch {
@@ -70,7 +117,12 @@ function writePins(pins: Record<string, string>): void {
 
 /** The trusted hash pinned for a URL, or null if it has never been pinned. */
 export function getPluginBundlePin(url: string): string | null {
-  return readPins()[url] ?? null;
+  return readPins()[url]?.hash ?? null;
+}
+
+/** The manifest version recorded with a URL's pin, or null when none was recorded. */
+export function getPluginBundlePinVersion(url: string): string | null {
+  return readPins()[url]?.version ?? null;
 }
 
 /**
@@ -79,10 +131,12 @@ export function getPluginBundlePin(url: string): string | null {
  *
  * @param url - The plugin manifest URL.
  * @param hash - The bundle hash to trust from now on.
+ * @param version - The manifest version of the pinned bundle, kept so a later
+ *   registry release can be offered as an update instead of a failure.
  */
-export function pinPluginBundle(url: string, hash: string): void {
+export function pinPluginBundle(url: string, hash: string, version?: string): void {
   const pins = readPins();
-  pins[url] = hash;
+  pins[url] = version === undefined ? { hash } : { hash, version };
   writePins(pins);
 }
 
@@ -105,7 +159,13 @@ export type PluginBundleIntegrity =
   /** Hash matches the pin; allowed. */
   | { status: "unchanged" }
   /** Hash differs from the pin; blocked until the user reloads it. */
-  | { status: "changed"; pinnedHash: string; currentHash: string };
+  | {
+      status: "changed";
+      pinnedHash: string;
+      currentHash: string;
+      /** Version recorded with the pin, or null for a legacy pin. */
+      pinnedVersion: string | null;
+    };
 
 /**
  * Verify a freshly-fetched URL bundle against its pinned hash.
@@ -117,20 +177,36 @@ export type PluginBundleIntegrity =
  *
  * @param url - The plugin manifest URL that produced the bundle.
  * @param bundle - The fetched entry/style sources.
+ * @param version - The bundle's manifest version, recorded with the pin.
+ * @param precomputedHash - The bundle's hash, when the caller already has it.
  * @returns The integrity verdict.
  */
 export async function verifyPluginBundleIntegrity(
   url: string,
   bundle: PluginBundleForHashing,
+  version?: string,
+  precomputedHash?: string,
 ): Promise<PluginBundleIntegrity> {
-  const currentHash = await computePluginBundleHash(bundle);
-  const pinnedHash = getPluginBundlePin(url);
-  if (pinnedHash === null) {
-    pinPluginBundle(url, currentHash);
+  const currentHash = precomputedHash ?? (await computePluginBundleHash(bundle));
+  const pin = readPins()[url];
+  if (!pin) {
+    pinPluginBundle(url, currentHash, version);
     return { status: "pinned-first-use" };
   }
-  if (pinnedHash === currentHash) {
+  if (pin.hash === currentHash) {
+    // Record the fetched manifest's version: a legacy pin has none, and a
+    // registry install pins the entry's announced version before the manifest
+    // is fetched. The update check compares against this, so it must describe
+    // the bundle the hash belongs to.
+    if (version !== undefined && pin.version !== version) {
+      pinPluginBundle(url, currentHash, version);
+    }
     return { status: "unchanged" };
   }
-  return { status: "changed", pinnedHash, currentHash };
+  return {
+    status: "changed",
+    pinnedHash: pin.hash,
+    currentHash,
+    pinnedVersion: pin.version ?? null,
+  };
 }

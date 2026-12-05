@@ -1,10 +1,12 @@
 """An MCP server that authors GeoLibre projects.
 
-Every tool reads a ``.geolibre.json`` file, applies one change through
-:mod:`geolibre.authoring`, and writes it back, so the project on disk is the
-only state. Nothing here needs a browser, a running app, or the bundled web
-build: the output is a project file the user opens in GeoLibre (desktop, web, or
-Jupyter), or a standalone HTML page exported from it.
+Project-authoring tools apply changes through :mod:`geolibre.authoring` and
+write ``.geolibre.json`` files, so the project on disk is the only state. They
+need no browser, running app, or bundled web build. ``show_map`` also offers
+an interactive MCP Apps preview using a bundled single-file view (read-only by
+default, with explicit user-triggered save-back through session-bound,
+version-checked app tools); clients without Apps support still receive its
+project summary.
 
 The ``mcp`` SDK is an optional dependency (``pip install "geolibre[mcp]"``); it
 is imported here and nowhere else in the package, so the rest of ``geolibre``
@@ -23,13 +25,39 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from mcp.server import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ResourceError, ToolError
+from mcp.types import CallToolResult
 
 from .. import __version__, authoring
 from .. import project as _project
 from ..geolibre import render_project_html
 from ..legends import builtin_legend_names
-from .workspace import EXPORT_SUFFIXES, PROJECT_SUFFIXES, Workspace, WorkspaceError
+from ._helpers import (
+    SHOW_MAP_HTML as SHOW_MAP_HTML,
+)
+from ._helpers import (
+    _build_layer,
+    _require_project,
+    _summarize,
+)
+from ._helpers import (
+    _preview_style_mode as _preview_style_mode,
+)
+from ._live_tools import (
+    PLUGIN_ACTIVATION_TIMEOUT_SECONDS as PLUGIN_ACTIVATION_TIMEOUT_SECONDS,
+)
+from ._live_tools import (
+    PLUGIN_TOOL_TIMEOUT_SECONDS as PLUGIN_TOOL_TIMEOUT_SECONDS,
+)
+from ._live_tools import register_live_tools
+from ._preview_tools import register_preview_tools
+from .network import PreviewSessions
+from .workspace import (
+    EXPORT_SUFFIXES,
+    PROJECT_SUFFIXES,
+    Workspace,
+    WorkspaceError,
+)
 
 INSTRUCTIONS = """\
 Use these tools whenever someone asks for a **map**: a choropleth, a web map, a
@@ -50,6 +78,25 @@ Typical flow: `create_project` -> one or more `add_*_layer` calls -> style and
 frame it (`style_layer`, `classify_layer`, `set_view`, `add_legend`) ->
 `export_html` if the user wants something they can open in a browser directly.
 
+After building or changing a map, `show_map` previews it inline in clients that
+support MCP Apps (an interactive map that opens read-only and lets the user
+explicitly save camera, layer visibility, or bounded layer styling back to the
+project, or share a selected feature with the conversation); elsewhere it
+returns the same summary `describe_project` would start from.
+
+When GeoLibre Desktop is open, the `live_*` tools change that map on screen.
+The user opens Processing → Jupyter Notebook once so the desktop relay is
+listening; the panel can be closed after that. Call `live_status` first. Use
+the file tools when the deliverable is a saved `.geolibre.json`, and `live_*`
+when the user is looking at the app and wants it to move now. A live edit
+stays in the open session until the user saves the project in the app.
+Processing (buffer, clip, dissolve, ...) runs in the app, so it is live-only:
+`live_list_algorithms`, then `live_run_algorithm`.
+
+Beyond layers: `set_labels` and `set_layer_filter` label and filter a layer's
+features, `set_plugin_state` stores a plugin's saved state, and
+`set_story_map` / `add_story_chapter` build a scroll-driven story map.
+
 Pick the layer tool by what the data *is*, not by file extension alone:
 - `add_geojson_layer`  - vector data inlined into the project (a URL, a local
   file, or literal GeoJSON). Best for small/medium vector data you want to
@@ -58,10 +105,14 @@ Pick the layer tool by what the data *is*, not by file extension alone:
   GeoJSON) read in place rather than inlined.
 - `add_raster_layer`   - a Cloud Optimized GeoTIFF (COG).
 - `add_tile_layer`     - a raster XYZ tile template with {z}/{x}/{y}.
+- `add_planetary_computer_layer` - Microsoft Planetary Computer imagery
+  (Sentinel-2, Landsat, NAIP, DEMs) by collection: one STAC item, or a
+  date-range mosaic. Needs no tile URL or credentials.
 - `add_tiles_layer`    - PMTiles or a vector tile service.
 - `add_ogc_layer`      - a WMS or WMTS endpoint.
 - `add_lidar_layer`    - a LAS/LAZ/COPC/EPT point cloud by URL.
-- `add_3d_tiles_layer` - an OGC 3D Tiles tileset (URL or Cesium Ion asset id).
+- `add_3d_tiles_layer` - an OGC 3D Tiles tileset (URL or Cesium Ion asset id),
+  or an ArcGIS I3S scene layer URL.
 - `add_cesium_ion_layer` - a Cesium Ion asset (tileset or imagery) by id, 3D globe only.
 - `add_czml_layer`     - a CZML dynamic 3D scene (orbits, vehicle tracks) by URL or
   inline packets, 3D globe only.
@@ -72,133 +123,31 @@ feature data.
 """
 
 
-#: Keys that mark a loaded JSON object as a GeoLibre project. ``load_project``
-#: accepts any JSON object and seeds ``layers`` when it is absent, so without
-#: this check an edit tool pointed at an unrelated JSON file inside a root —
-#: ``package.json``, say — would load it, apply the change, and write a project
-#: over it. Every project this package or the app writes carries both keys.
-#: ``layers`` is deliberately not among them: it is neither exclusive to this
-#: format (other map and style configs use a top-level ``layers`` array) nor
-#: reliable, since ``load_project`` normalizes it onto whatever it loaded.
-PROJECT_MARKERS = ("mapView", "basemapStyleUrl")
-
-
-def _require_project(file: Path, project: dict[str, Any]) -> None:
-    """Refuse to rewrite a JSON file that is not a GeoLibre project.
-
-    Args:
-        file: The resolved path the project was loaded from.
-        project: The loaded JSON object.
-
-    Raises:
-        WorkspaceError: If the object carries no sign of being a project.
-    """
-    if any(key in project for key in PROJECT_MARKERS):
-        return
-    raise WorkspaceError(
-        f"{file} does not look like a GeoLibre project (no "
-        f"{' or '.join(PROJECT_MARKERS)} key). Refusing to overwrite it; call "
-        "create_project to start a new one."
-    )
-
-
-def _build_layer(
-    builder: Callable[..., dict[str, Any]],
-    *args: Any,
-    style: dict[str, Any] | None = None,
-    **kwargs: Any,
-) -> dict[str, Any]:
-    """Call a layer builder, reporting a colliding `style` key as a ValueError.
-
-    Every builder takes ``**style``, so an unrecognized key is simply carried
-    into the layer's style. A key that names one of the builder's own
-    parameters (``source_url``, ``render_mode``, ``colormap``, ``picker``, ...)
-    is different: it either arrives as a duplicate keyword and raises
-    ``TypeError``, or — for a parameter this tool does not forward — binds to
-    real behavior while the docstring promised style overrides. A model driving
-    these tools sees only "style: object" in the schema, so guessing such a key
-    is realistic, and either outcome should read back as a plain message naming
-    the offending key.
-
-    Args:
-        builder: The ``geolibre.project`` layer builder to call.
-        *args: Positional arguments for the builder.
-        style: The caller-supplied style dict, merged in last.
-        **kwargs: The tool's own keyword arguments for the builder.
-
-    Returns:
-        The built layer dict.
-
-    Raises:
-        ValueError: If a style key collides with a parameter of the builder.
-    """
-    style = style or {}
-    # Compare against the builder's whole signature, not just the arguments this
-    # tool forwards. A builder takes parameters the tool does not expose
-    # (vector_layer's `picker`/`ingest_mode`, vector_tiles_layer's singular
-    # `source_layer`), and those bind to real behavior rather than to **style —
-    # so a model treating `style` as paint-only would silently flip them.
-    reserved = {
-        parameter.name
-        for parameter in inspect.signature(builder).parameters.values()
-        if parameter.kind is not inspect.Parameter.VAR_KEYWORD
-    }
-    collisions = sorted(set(style) & reserved)
-    if collisions:
-        raise ValueError(
-            f"style keys {collisions} name parameters of this layer type, not style "
-            "properties; pass them as their own arguments, or drop them."
-        )
-    try:
-        return builder(*args, **kwargs, **style)
-    except TypeError as exc:
-        # A style key colliding with one of the builder's *positional*
-        # parameters (name, url, data) lands here rather than above.
-        raise ValueError(
-            f"style contains a key this layer type takes as its own "
-            f"parameter — pass it as that parameter instead ({exc})."
-        ) from exc
-
-
 def _reports_its_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
-    """Wrap a tool so a rejected call tells the caller why it was rejected.
+    """Expose anticipated validation failures for synchronous and async tools.
 
-    Every validation failure in this package is a ``ValueError`` (``WorkspaceError``
-    subclasses it), raised where the rule lives -- in :mod:`geolibre.authoring`,
-    :mod:`geolibre.project`, :mod:`geolibre.mcp.workspace`, or a tool body here --
-    so none of those modules has to import the MCP SDK. But the SDK reserves
-    ``ToolError`` for a failure the tool *anticipated* and treats anything else as
-    a crash, withholding its message: from mcp 2.1 the caller of, say,
-    ``add_ogc_layer`` without ``layers`` sees only "Error executing tool
-    add_ogc_layer" instead of the sentence naming the missing argument. An agent
-    that cannot read why a call was rejected cannot correct it, so it retries the
-    same call or gives up.
-
-    Restating each failure as a ``ToolError`` at the tool boundary keeps the rules
-    SDK-free and the messages intact. A crash still surfaces as a crash: only
-    ``ValueError`` is translated, and the original stays attached as ``__cause__``
-    for the server log.
-
-    Every tool is synchronous. An ``async def`` one would return an unawaited
-    coroutine from the wrapper and raise its ``ValueError`` after the ``try``
-    below has exited, so its messages would be withheld again with nothing to
-    show for the wrapper -- it is refused here rather than registered that way.
+    The MCP SDK hides unexpected exception messages from clients. Our builders,
+    workspace checks, and preview checks raise ValueError for anticipated input
+    failures, with explanations the caller needs to correct the request.
+    Restating those as ToolError preserves their messages across the SDK
+    boundary. Other exceptions remain unexpected and keep the SDK's masking.
 
     Args:
-        fn: The tool function to wrap.
+        fn: The synchronous or asynchronous tool function to wrap.
 
     Returns:
-        The same function, with anticipated failures restated as ``ToolError``.
-
-    Raises:
-        TypeError: If *fn* is a coroutine function.
+        A wrapper preserving the function's metadata and sync/async behavior.
     """
     if inspect.iscoroutinefunction(fn):
-        raise TypeError(
-            f"{fn.__name__} is async, which this wrapper cannot report errors for; "
-            "give _reports_its_errors a coroutine branch that awaits fn inside the "
-            "same try, and register the tool through that."
-        )
+
+        @functools.wraps(fn)
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return await fn(*args, **kwargs)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from exc
+
+        return async_wrapper
 
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -208,16 +157,6 @@ def _reports_its_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
             raise ToolError(str(exc)) from exc
 
     return wrapper
-
-
-def _summarize(path: Path, project: dict[str, Any], **extra: Any) -> dict[str, Any]:
-    """Build a tool result: what changed, plus where the project now stands."""
-    return {
-        "path": str(path),
-        "name": project.get("name"),
-        "layerCount": len(authoring.layers_of(project)),
-        **extra,
-    }
 
 
 def build_server(workspace: Workspace) -> MCPServer:
@@ -252,6 +191,8 @@ def build_server(workspace: Workspace) -> MCPServer:
         register = server.tool(**kwargs)
         return lambda fn: register(_reports_its_errors(fn))
 
+    preview_sessions = PreviewSessions()
+
     @contextlib.contextmanager
     def edit(path: str) -> Iterator[tuple[Path, dict[str, Any]]]:
         """Load a project, yield it for mutation, and save it back.
@@ -263,12 +204,13 @@ def build_server(workspace: Workspace) -> MCPServer:
         file that happens to sit inside a root.
         """
         file = workspace.resolve_output(path, suffixes=PROJECT_SUFFIXES, overwrite=True)
-        if not file.is_file():
-            raise WorkspaceError(f"File not found: {file}")
-        project = authoring.load_project(file)
-        _require_project(file, project)
-        yield file, project
-        authoring.save_project(file, project)
+        with preview_sessions.project_write_lock(file):
+            if not file.is_file():
+                raise WorkspaceError(f"File not found: {file}")
+            project = authoring.load_project(file)
+            _require_project(file, project)
+            yield file, project
+            authoring.save_project(file, project)
 
     def load_geojson(data: Any) -> tuple[dict[str, Any], str | None]:
         """Coerce a GeoJSON input to a FeatureCollection and its source URL.
@@ -334,23 +276,24 @@ def build_server(workspace: Workspace) -> MCPServer:
         # destroy an unrelated config. A file that cannot be read as a project
         # at all — malformed, not an object, oversized — is the case to refuse
         # hardest, not the one where the check falls away.
-        if file.exists():
-            try:
-                existing = authoring.load_project(file)
-            except ValueError as exc:
-                raise WorkspaceError(
-                    f"{file} exists and could not be read as a GeoLibre project ({exc}). "
-                    "Refusing to overwrite it; delete it first if it is not wanted."
-                ) from exc
-            _require_project(file, existing)
-        project = _project.build_empty_project(name, center=center)
-        if zoom is not None:
-            # Through set_view so the initial zoom is clamped to [0, 24] exactly
-            # as a later set_view call would clamp it.
-            authoring.set_view(project, zoom=zoom)
-        if basemap:
-            authoring.set_basemap(project, basemap)
-        authoring.save_project(file, project)
+        with preview_sessions.project_write_lock(file):
+            if file.exists():
+                try:
+                    existing = authoring.load_project(file)
+                except ValueError as exc:
+                    raise WorkspaceError(
+                        f"{file} exists and could not be read as a GeoLibre project ({exc}). "
+                        "Refusing to overwrite it; delete it first if it is not wanted."
+                    ) from exc
+                _require_project(file, existing)
+            project = _project.build_empty_project(name, center=center)
+            if zoom is not None:
+                # Through set_view so the initial zoom is clamped to [0, 24] exactly
+                # as a later set_view call would clamp it.
+                authoring.set_view(project, zoom=zoom)
+            if basemap:
+                authoring.set_basemap(project, basemap)
+            authoring.save_project(file, project)
         return _summarize(file, project, mapView=project["mapView"])
 
     @tool()
@@ -372,19 +315,21 @@ def build_server(workspace: Workspace) -> MCPServer:
 
     @tool()
     def list_catalog() -> dict[str, Any]:
-        """List the named basemaps, color ramps, and legend presets available.
+        """List the named basemaps, color ramps, legend presets, and plugin ids.
 
         Call this before guessing a basemap or colormap name; the names here are
         the ones the app renders identically.
 
         Returns:
             The basemap name-to-URL mapping, the color ramp names accepted by
-            `classify_layer` and `add_colorbar`, and the built-in legend presets.
+            `classify_layer` and `add_colorbar`, the built-in legend presets,
+            and the built-in plugin ids `set_plugin_state` accepts.
         """
         return {
             "basemaps": authoring.basemap_catalog(),
             "colorRamps": authoring.color_ramp_names(),
             "legendPresets": builtin_legend_names(),
+            "pluginStateIds": sorted(_project.PLUGIN_STATE_IDS),
             "workspaceRoots": [str(root) for root in workspace.roots],
         }
 
@@ -431,6 +376,42 @@ def build_server(workspace: Workspace) -> MCPServer:
                 source_url=source_url,
                 style=style,
             )
+            layer_id = authoring.add_layer(project, layer, index=index)
+        return _summarize(file, project, layerId=layer_id, layerName=layer.get("name"))
+
+    @tool()
+    def add_sql_query_layer(
+        path: str,
+        name: str,
+        data: str,
+        sql: str,
+        style: dict[str, Any] | None = None,
+        index: int | None = None,
+    ) -> dict[str, Any]:
+        """Add a DuckDB query definition and an embedded GeoJSON result.
+
+        This tool stores a supplied result without executing SQL. The result
+        renders immediately on open. Refresh in the app executes the query
+        against the other project layers using SQL Workspace table names.
+
+        Args:
+            path: Destination .geolibre.json file in the workspace.
+            name: Layer display name.
+            data: Result GeoJSON text, public URL, or workspace file, capped at
+                50 MB. Source layers for refresh must also be in the project.
+            sql: Non-empty DuckDB SQL statement that produced the result.
+            style: Layer style overrides, such as fillColor or circleRadius.
+            index: Draw-order position; appended on top when omitted.
+
+        Returns:
+            The new layer id and the updated project summary.
+
+        Raises:
+            ValueError: If the result, SQL, or style options are invalid.
+        """
+        with edit(path) as (file, project):
+            collection, _source_url = load_geojson(data)
+            layer = _build_layer(_project.sql_query_layer, name, collection, sql, style=style)
             layer_id = authoring.add_layer(project, layer, index=index)
         return _summarize(file, project, layerId=layer_id, layerName=layer.get("name"))
 
@@ -547,6 +528,73 @@ def build_server(workspace: Workspace) -> MCPServer:
         return add(path, layer, index)
 
     @tool()
+    def add_planetary_computer_layer(
+        path: str,
+        collection: str,
+        item: str | None = None,
+        name: str | None = None,
+        datetime: str | None = None,
+        bbox: list[float] | None = None,
+        preset: str | None = None,
+        assets: list[str] | None = None,
+        expression: str | None = None,
+        rescale: list[float] | None = None,
+        colormap: str | None = None,
+        max_cloud_cover: float | None = None,
+        index: int | None = None,
+    ) -> dict[str, Any]:
+        """Add Microsoft Planetary Computer imagery (Sentinel-2, Landsat, NAIP, DEMs, ...).
+
+        With `item` the layer draws that one STAC item. Without it the layer is
+        a mosaic: every item of the collection matching `datetime` and
+        `max_cloud_cover`, composited into one seamless layer (for example a
+        low-cloud Sentinel-2 summer composite). No credentials are needed and
+        nothing is fetched while authoring: GeoLibre's Planetary Computer panel
+        builds the layer when it opens the project.
+
+        Render it with a named `preset`, or with `assets` / `expression` plus
+        `rescale` and `colormap`. With none of them the collection's default
+        preset applies. Presets: sentinel-2-l2a has true-color, false-color,
+        ndvi, ndwi, nbr, ndbi, swir; landsat-c2-l2 has true-color, false-color,
+        ndvi, ndwi, nbr, thermal; naip has rgb, cir, ndvi; cop-dem-glo-30 and
+        cop-dem-glo-90 have elevation, hillshade.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            collection: STAC collection id, e.g. `sentinel-2-l2a`.
+            item: STAC item id to draw; omit for a mosaic of the collection.
+            name: The layer's display name; defaults to the item id or collection.
+            datetime: Mosaic only. Date range as `start/end`, e.g.
+                `2024-06-01/2024-08-31`.
+            bbox: `[west, south, east, north]` extent of the layer.
+            preset: A render preset name for the collection, e.g. `ndvi`.
+            assets: Asset names to render, e.g. `["B08", "B04", "B03"]`.
+            expression: Band math over assets, e.g. `(B08-B04)/(B08+B04)`.
+            rescale: `[min, max]` value range stretched to the output colors.
+            colormap: Named colormap for a single-band or expression render.
+            max_cloud_cover: Mosaic only. Keep items at or below this cloud
+                cover percentage.
+            index: Draw-order position; appended on top when omitted.
+
+        Returns:
+            The new layer's id and the project's updated layer count.
+        """
+        layer = _project.planetary_computer_layer(
+            collection,
+            item,
+            name=name,
+            datetime=datetime,
+            bbox=bbox,
+            preset=preset,
+            assets=assets,
+            expression=expression,
+            rescale=rescale,
+            colormap=colormap,
+            max_cloud_cover=max_cloud_cover,
+        )
+        return add(path, layer, index)
+
+    @tool()
     def add_ogc_layer(
         path: str,
         name: str,
@@ -627,6 +675,215 @@ def build_server(workspace: Workspace) -> MCPServer:
         return add(path, layer, index)
 
     @tool()
+    def add_wfs_layer(
+        path: str,
+        name: str,
+        endpoint: str,
+        type_name: str,
+        version: str = "2.0.0",
+        output_format: str = "application/json",
+        srs_name: str | None = "EPSG:4326",
+        max_features: int | None = 1000,
+        index: int | None = None,
+    ) -> dict[str, Any]:
+        """Add a WFS feature type as a vector layer.
+
+        Nothing is downloaded now: the app requests the features from the
+        service each time the project opens, so the layer stays current.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            name: The layer's display name.
+            endpoint: The WFS service endpoint.
+            type_name: The feature type, e.g. `topp:states`.
+            version: WFS protocol version, e.g. `2.0.0` or `1.1.0`.
+            output_format: Requested format; it must yield GeoJSON.
+            srs_name: Response CRS, or null to omit it.
+            max_features: Feature cap per request, or null for all.
+            index: Draw-order position; appended on top when omitted.
+
+        Returns:
+            The new layer's id and the project's updated layer count.
+        """
+        layer = _project.wfs_layer(
+            name,
+            endpoint,
+            type_name,
+            version=version,
+            output_format=output_format,
+            srs_name=srs_name,
+            max_features=max_features,
+        )
+        return add(path, layer, index)
+
+    @tool()
+    def add_arcgis_layer(
+        path: str,
+        name: str,
+        url: str,
+        service: str = "map",
+        tiled: bool = False,
+        sublayers: str | None = None,
+        rendering_rule: dict[str, Any] | str | None = None,
+        max_features: int | None = None,
+        bounds: list[float] | None = None,
+        attribution: str | None = None,
+        index: int | None = None,
+    ) -> dict[str, Any]:
+        """Add an ArcGIS REST service layer (MapServer, ImageServer, FeatureServer).
+
+        `map` and `image` draw the service as raster tiles from its export
+        endpoint. `feature` loads the features in view from the layer's query
+        endpoint when the project opens (MapLibre renderer). Token-protected
+        services are not supported. For a VectorTileServer use
+        `add_arcgis_vector_tile_layer`.
+        With `tiled=True`, public map/image cache metadata is fetched and its
+        Web Mercator XYZ grid is validated before the project is changed.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            name: The layer's display name.
+            url: `.../MapServer`, `.../ImageServer`, or a feature layer URL
+                such as `.../FeatureServer/0`.
+            service: `map`, `image`, or `feature`.
+            tiled: Use a validated map/image cache rather than dynamic export.
+                Incompatible grids and raw LERC caches are refused. Cannot be
+                combined with sublayers or a rendering rule. Public metadata
+                reads are limited to 2 MiB with a 30-second socket inactivity
+                timeout and an elapsed-time check between reads.
+            sublayers: MapServer sublayer ids to show, e.g. `0,2`.
+            rendering_rule: ImageServer rendering rule, e.g.
+                `{"rasterFunction": "Hillshade"}`.
+            max_features: Feature service cap on features loaded per view.
+            bounds: `[west, south, east, north]` in WGS84, so "zoom to layer"
+                can reach a service layer.
+            attribution: Attribution text (the service's copyright).
+            index: Draw-order position; appended on top when omitted.
+
+        Returns:
+            The new layer's id and the project's updated layer count.
+        """
+        layer = _project.arcgis_layer(
+            name,
+            url,
+            service=service,
+            tiled=tiled,
+            sublayers=sublayers,
+            rendering_rule=rendering_rule,
+            max_features=max_features,
+            bounds=bounds,
+            attribution=attribution,
+        )
+        return add(path, layer, index)
+
+    @tool()
+    def add_arcgis_vector_tile_layer(
+        path: str,
+        url: str,
+        name: str | None = None,
+        bounds: list[float] | None = None,
+        attribution: str | None = None,
+        index: int | None = None,
+    ) -> dict[str, Any]:
+        """Add an ArcGIS VectorTileServer drawn with the service's own style.
+
+        The service description and default style are read now and stored on
+        the layer the way the app saves one, so the project opens with the
+        service's cartography on every renderer. Public metadata reads are
+        limited to 2 MiB (description) and 8 MiB (style) with a 30-second
+        deadline each; a style the app cannot draw is refused before the
+        project changes. Tokens and portal item ids are not supported.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            url: The `.../VectorTileServer` URL.
+            name: The layer's display name; defaults to the service name.
+            bounds: `[west, south, east, north]` in WGS84 for "zoom to layer",
+                instead of the style's or service's extent.
+            attribution: Attribution text instead of the service credit.
+            index: Draw-order position; appended on top when omitted.
+
+        Returns:
+            The new layer's id and the project's updated layer count.
+        """
+        layer = _project.arcgis_vector_tile_layer(url, name, bounds=bounds, attribution=attribution)
+        return add(path, layer, index)
+
+    @tool()
+    def add_zarr_layer(
+        path: str,
+        name: str,
+        url: str,
+        variable: str,
+        selector: dict[str, Any] | None = None,
+        clim: list[float] | None = None,
+        colormap: str | None = None,
+        bounds: list[float] | None = None,
+        crs: str | None = None,
+        index: int | None = None,
+        icechunk_branch: str | None = None,
+    ) -> dict[str, Any]:
+        """Add one variable of a Zarr data cube (climate, ocean, imagery stacks).
+
+        The app draws it when the project opens. Public Icechunk repositories
+        reopen on the saved branch; local stores require a session-only reader.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            name: The layer's display name.
+            url: An `https://`, `s3://`, or `gs://` Zarr store URL.
+            variable: The array to draw, e.g. `tas`.
+            selector: Values for the non-spatial dimensions, e.g.
+                `{"time": 0}`.
+            clim: `[min, max]` color range.
+            colormap: Colormap name, e.g. `viridis`.
+            bounds: `[west, south, east, north]` when the store has no
+                coordinate arrays.
+            crs: The store's CRS when it is not EPSG:4326.
+            index: Draw-order position; appended on top when omitted.
+            icechunk_branch: Branch of a public HTTP(S) Icechunk repository.
+
+        Returns:
+            The new layer's id and the project's updated layer count.
+        """
+        layer = _project.zarr_layer(
+            name,
+            url,
+            variable,
+            icechunk_branch=icechunk_branch,
+            selector=selector,
+            clim=clim,
+            colormap=colormap,
+            bounds=bounds,
+            crs=crs,
+        )
+        return add(path, layer, index)
+
+    @tool()
+    def add_video_layer(
+        path: str,
+        name: str,
+        urls: list[str],
+        coordinates: list[list[float]],
+        index: int | None = None,
+    ) -> dict[str, Any]:
+        """Add a georeferenced video overlay.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            name: The layer's display name.
+            urls: `https://` video URLs, the first preferred and the rest
+                format fallbacks (e.g. MP4 then WebM).
+            coordinates: Four `[lng, lat]` corners: top-left, top-right,
+                bottom-right, bottom-left.
+            index: Draw-order position; appended on top when omitted.
+
+        Returns:
+            The new layer's id and the project's updated layer count.
+        """
+        return add(path, _project.video_layer(name, list(urls), coordinates), index)
+
+    @tool()
     def add_tiles_layer(
         path: str,
         name: str,
@@ -701,6 +958,73 @@ def build_server(workspace: Workspace) -> MCPServer:
         return add(path, _project.lidar_layer(name, url), index)
 
     @tool()
+    def add_spaceborne_lidar_layer(
+        path: str,
+        input_file: str,
+        name: str | None = None,
+        beams: list[str] | None = None,
+        fields: list[str] | None = None,
+        quality_filter: bool = True,
+        bbox: list[float] | None = None,
+        max_points: int = 100_000,
+        color_by: str | None = None,
+        index: int | None = None,
+    ) -> dict[str, Any]:
+        """Add ICESat-2 (ATL06, ATL08) or GEDI (L2A, L2B, L4A) footprints from an HDF5 granule.
+
+        Reads a local granule the way the app's Add Data → ICESat-2 / GEDI
+        does: one point per segment or shot, the product's quality filter, and
+        `beam`, `beam_type`, `time` and `distance_km` on every point, colored by
+        the product's main field. The points are stored in the project, so the
+        granule is not needed afterwards. Needs `geolibre[spaceborne]`.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            input_file: The `.h5` granule, inside the workspace.
+            name: Layer display name; `"<product> <file name>"` when omitted.
+            beams: Beams to read (`gt1l`..`gt3r` or `BEAM0000`..`BEAM1011`); all
+                when omitted.
+            fields: Field names (`h_canopy`, `rh50`) or dataset paths relative to
+                the beam; the product defaults when omitted.
+            quality_filter: Drop footprints the product's quality flag rejects.
+            bbox: `[west, south, east, north]` to keep only footprints inside.
+            max_points: Cap on points; every beam is thinned evenly to stay under it.
+            color_by: Field to color by; the main field when omitted, `""` for
+                one color.
+            index: Draw-order position; omit to add on top.
+
+        Returns:
+            A summary of the added layer, with the product and how many
+            footprints were read, matched and kept.
+        """
+        from geolibre.spaceborne_lidar import spaceborne_lidar_layer
+
+        file = workspace.resolve(input_file, must_exist=True)
+        if file.suffix.lower() not in (".h5", ".hdf5", ".he5"):
+            raise ValueError("The granule must be an .h5 (HDF5) file.")
+        # Read inside edit() so a bad project path fails before the granule read.
+        with edit(path) as (project_file, project):
+            layer, result = spaceborne_lidar_layer(
+                file,
+                name,
+                beams=beams,
+                fields=fields,
+                quality_filter=quality_filter,
+                bbox=bbox,
+                max_points=max_points,
+                color_by=color_by,
+            )
+            layer_id = authoring.add_layer(project, layer, index=index)
+        summary = _summarize(project_file, project, layerId=layer_id, layerName=layer.get("name"))
+        summary["footprints"] = {
+            "product": result.product,
+            "total": result.total,
+            "matched": result.matched,
+            "kept": result.kept,
+        }
+        return summary
+
+    @tool()
     def get_point_cloud_annotations(path: str) -> dict[str, Any]:
         """Read the point labels and 3D boxes saved by the point cloud annotator.
 
@@ -708,9 +1032,13 @@ def build_server(workspace: Workspace) -> MCPServer:
             path: Path to the `.geolibre.json` file.
 
         Returns:
-            Per source URL, how many points were relabelled per class, plus
-            every saved 3D box (`class_code`, `center` [lng, lat, elevation m],
-            `size` [length, width, height] m, `yaw` radians from east).
+            Per source URL, how many points were relabelled per class and how
+            many points each instance (object) id holds; the project's custom
+            classes; the 3D vectors (`kind` polyline/polygon/keypoint with
+            `points` [lng, lat, elevation m]); and every saved 3D box
+            (`class_code`, `center` [lng, lat, elevation m], `size` [length,
+            width, height] m, `yaw` radians from east, `status`
+            new/reviewed/flagged, and free-form `attributes`).
         """
         file = workspace.resolve(path, must_exist=True)
         project = authoring.load_project(file)
@@ -726,7 +1054,151 @@ def build_server(workspace: Workspace) -> MCPServer:
                 for code in edits.values():
                     counts[str(code)] = counts.get(str(code), 0) + 1
         boxes = [{**box, "url": _project.redact_url(box["url"])} for box in annotations["boxes"]]
-        return {"labels": labels, "boxes": boxes}
+        # Instances as point counts per id, like the labels, not every point.
+        instances: dict[str, dict[str, int]] = {}
+        for url, nodes in annotations["instances"].items():
+            counts = instances.setdefault(_project.redact_url(url), {})
+            for edits in nodes.values():
+                for instance in edits.values():
+                    counts[str(instance)] = counts.get(str(instance), 0) + 1
+        return {
+            "labels": labels,
+            "instances": instances,
+            "boxes": boxes,
+            "vectors": [
+                {**vector, "url": _project.redact_url(vector["url"])}
+                for vector in annotations["vectors"]
+            ],
+            "classes": annotations["classes"],
+        }
+
+    @tool()
+    def set_point_cloud_classes(path: str, classes: list[dict[str, Any]]) -> dict[str, Any]:
+        """Define the point cloud annotator's custom classes (its label schema).
+
+        Custom classes extend the ASPRS standard classes (0-18) with codes the
+        annotator can assign; the LiDAR layer draws them in their colour and
+        names them in its legend. Existing labels, instances and boxes are kept.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            classes: `{"code", "name", "color"}` objects: `code` an integer
+                19-255 (64-255 are the ASPRS user range), `name` text, `color`
+                `"#rrggbb"`. An empty list clears them.
+
+        Returns:
+            The project summary with the classes as saved.
+        """
+        with edit(path) as (file, project):
+            saved = authoring.set_point_cloud_classes(project, classes)
+        return _summarize(file, project, classes=saved)
+
+    def lidar_source(project: dict[str, Any], url: str) -> str:
+        """Check `url` is one of the project's LiDAR layers and return it."""
+        urls = authoring.lidar_source_urls(project)
+        if url not in urls:
+            listed = ", ".join(_project.redact_url(item) for item in urls) or "none"
+            raise ValueError(
+                f"No LiDAR layer in the project uses that URL (LiDAR layers: {listed})."
+            )
+        return url
+
+    def point_cloud_file(path: str) -> Path:
+        """Resolve an existing LAS/LAZ/COPC file inside the workspace."""
+        file = workspace.resolve(path, must_exist=True)
+        if file.suffix.lower() not in (".las", ".laz"):
+            raise ValueError("The point cloud file must be a .las or .laz (COPC) file.")
+        return file
+
+    @tool()
+    def prelabel_point_cloud(
+        path: str,
+        url: str,
+        input_file: str,
+        tool: str = "ground",
+        only_unclassified: bool = True,
+    ) -> dict[str, Any]:
+        """Pre-label a LiDAR layer's points with a Whitebox classifier, headlessly.
+
+        Runs the same classifiers as the app's Pre-label on a local copy of the
+        layer's LAS/LAZ/COPC file and saves the changed classes as annotator
+        labels for that layer (keyed by COPC node and index, so they apply when
+        the app streams the layer). Needs `geolibre[pointcloud]`.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            url: The LiDAR layer's source URL the labels belong to.
+            input_file: A local copy of that point cloud (same file as `url`).
+            tool: `ground` (ground vs. other) or `ground-vegetation` (also marks
+                vegetation).
+            only_unclassified: Only relabel points still 0 or 1, keeping every
+                class the survey or a user already set.
+
+        Returns:
+            How many points were relabelled into each class.
+        """
+        from geolibre import pointcloud as _pointcloud
+
+        file = point_cloud_file(input_file)
+        with edit(path) as (project_file, project):
+            source = lidar_source(project, url)
+            current, _ = _pointcloud.labels_for_source(project, source)
+            labels = _pointcloud.prelabel_point_cloud(
+                file, tool, current=current, only_unclassified=only_unclassified
+            )
+            authoring.merge_point_labels(project, source, labels)
+        counts: dict[str, int] = {}
+        for edits in labels.values():
+            for code in edits.values():
+                counts[str(code)] = counts.get(str(code), 0) + 1
+        return _summarize(
+            project_file,
+            project,
+            url=_project.redact_url(source),
+            tool=tool,
+            relabelled=sum(counts.values()),
+            classes=counts,
+        )
+
+    @tool()
+    def write_labeled_point_cloud(
+        path: str,
+        url: str,
+        input_file: str,
+        output_file: str,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        """Write a LiDAR layer's file with the project's point labels applied.
+
+        Streams a local copy of the layer's LAS/LAZ/COPC file chunk by chunk and
+        writes every point with the annotator's saved classes (and instance ids,
+        as a uint32 `instance` dimension) applied, so labels made on the
+        streamed view cover the full-resolution file. COPC input is written as
+        plain LAS/LAZ. Needs `geolibre[pointcloud]`.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            url: The LiDAR layer's source URL whose labels to apply.
+            input_file: A local copy of that point cloud.
+            output_file: The `.las` or `.laz` file to write.
+            overwrite: Replace an existing output file.
+
+        Returns:
+            How many points were written, relabelled and given an instance.
+        """
+        from geolibre import pointcloud as _pointcloud
+
+        file = point_cloud_file(input_file)
+        output = workspace.resolve_output(
+            output_file, suffixes=(".las", ".laz"), overwrite=overwrite
+        )
+        if output == file:
+            raise ValueError("The output must be a different file from the input.")
+        project = authoring.load_project(workspace.resolve(path, must_exist=True))
+        source = lidar_source(project, url)
+        labels, instances = _pointcloud.labels_for_source(project, source)
+        result = _pointcloud.write_labeled_point_cloud(file, output, labels, instances)
+        return {"output": str(output), "url": _project.redact_url(source), **result}
 
     @tool()
     def add_3d_tiles_layer(
@@ -746,7 +1218,8 @@ def build_server(workspace: Workspace) -> MCPServer:
         Args:
             path: Path to the `.geolibre.json` file.
             name: The layer's display name.
-            url: URL of the tileset's `tileset.json`.
+            url: URL of the tileset's `tileset.json`, or of an ArcGIS I3S
+                scene layer (`.../SceneServer/layers/<n>`).
             ion_asset_id: A Cesium Ion asset id, instead of `url`.
             altitude_offset: Metres to shift the tileset vertically, to correct
                 a tileset that floats above or sinks below the terrain.
@@ -883,10 +1356,34 @@ def build_server(workspace: Workspace) -> MCPServer:
         return _summarize(file, project, removedLayerId=layer_id)
 
     @tool()
+    def duplicate_layer(
+        path: str,
+        layer: str,
+        name: str | None = None,
+        index: int | None = None,
+    ) -> dict[str, Any]:
+        """Duplicate an existing layer with a new layer id.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            layer: The source layer's id or display name.
+            name: Optional display name for the copy (defaults to `<name> copy`).
+            index: Optional draw-order position; appended on top when omitted.
+
+        Returns:
+            A summary of the newly created layer copy.
+        """
+        with edit(path) as (file, project):
+            summary = authoring.duplicate_layer(project, layer, name=name, index=index)
+        return _summarize(file, project, layer=summary)
+
+    @tool()
     def style_layer(path: str, layer: str, style: dict[str, Any]) -> dict[str, Any]:
         """Set style properties on a layer, merging with what is already there.
 
         Common keys: `fillColor`, `fillOpacity`, `strokeColor`, `strokeWidth`,
+        `strokeOpacity` (0-1), `strokeDash` (dash and gap lengths in multiples
+        of the width, `[]` for solid, e.g. `[4, 2]`), `strokeBlur` (px),
         `circleRadius` (point size), `textColor`, `textSize`, `minZoom`,
         `maxZoom`. For a data-driven choropleth use `classify_layer` instead of
         writing the `vectorStyle*` keys by hand.
@@ -973,6 +1470,93 @@ def build_server(workspace: Workspace) -> MCPServer:
         return _summarize(file, project, popup=config)
 
     @tool()
+    def clear_popup(path: str, layer: str) -> dict[str, Any]:
+        """Drop a layer's custom popup config, restoring the app's default popup.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            layer: The layer's id or display name.
+
+        Returns:
+            A summary of the updated layer.
+        """
+        with edit(path) as (file, project):
+            summary = authoring.clear_popup(project, layer)
+        return _summarize(file, project, layer=summary)
+
+    @tool()
+    def set_layer_metadata(
+        path: str,
+        layer: str,
+        title: str | None = None,
+        abstract: str | None = None,
+        keywords: list[str] | None = None,
+        license: str | None = None,
+        attribution: str | None = None,
+        contact: dict[str, str] | None = None,
+        lineage: str | None = None,
+        temporal_start: str | None = None,
+        temporal_end: str | None = None,
+        links: list[Any] | None = None,
+        merge: bool = True,
+    ) -> dict[str, Any]:
+        """Describe a layer for catalogs: title, abstract, keywords, license, and more.
+
+        This is the layer's descriptive metadata the app shows in its Metadata
+        dialog, exports as a STAC Item, and writes into GeoParquet exports. It
+        changes nothing about how the layer draws.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            layer: The layer's id or display name.
+            title: Human-readable title.
+            abstract: Free-text summary of the data.
+            keywords: Keywords describing the data.
+            license: SPDX license identifier (e.g. `CC-BY-4.0`) or free text.
+            attribution: Credit line for the data's producers.
+            contact: Object with any of `name`, `email`, `organization`.
+            lineage: How the data was produced: sources and processing steps.
+            temporal_start: ISO 8601 date (`YYYY-MM-DD`) or date-time the data
+                starts covering.
+            temporal_end: ISO 8601 date or date-time the data stops covering.
+            links: URLs, or objects with `href` plus optional `rel` and `title`.
+            merge: Keep the fields you do not pass (the default). False
+                replaces the whole block with exactly what you pass.
+
+        Returns:
+            The layer's descriptive metadata after the change.
+        """
+        fields: dict[str, Any] = {
+            key: value
+            for key, value in {
+                "title": title,
+                "abstract": abstract,
+                "keywords": keywords,
+                "license": license,
+                "attribution": attribution,
+                "contact": contact,
+                "lineage": lineage,
+                "links": links,
+            }.items()
+            if value is not None
+        }
+        with edit(path) as (file, project):
+            if temporal_start is not None or temporal_end is not None:
+                # The two bounds are separate parameters, so merge them one by
+                # one: passing only a start keeps the stored end, and vice versa.
+                stored: dict[str, Any] = {}
+                if merge:
+                    current = authoring.find_layer(project, layer).get("descriptiveMetadata")
+                    extent = current.get("temporalExtent") if isinstance(current, dict) else None
+                    stored = extent if isinstance(extent, dict) else {}
+                fields["temporal_extent"] = (
+                    temporal_start if temporal_start is not None else stored.get("start"),
+                    temporal_end if temporal_end is not None else stored.get("end"),
+                )
+            metadata = authoring.set_layer_metadata(project, layer, merge=merge, **fields)
+        return _summarize(file, project, descriptiveMetadata=metadata)
+
+    @tool()
     def classify_layer(
         path: str,
         layer: str,
@@ -1047,6 +1631,21 @@ def build_server(workspace: Workspace) -> MCPServer:
         with edit(path) as (file, project):
             authoring.set_renderer(project, renderer, pane_id=pane_id)
         return _summarize(file, project, renderer=renderer, paneId=pane_id)
+
+    @tool()
+    def set_projection(path: str, projection: str) -> dict[str, Any]:
+        """Set the map projection for the project (`globe` or `mercator`).
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            projection: Either `"globe"` or `"mercator"`.
+
+        Returns:
+            The saved projection name and project summary.
+        """
+        with edit(path) as (file, project):
+            saved = authoring.set_projection(project, projection)
+        return _summarize(file, project, projection=saved)
 
     @tool()
     def set_map_layout(
@@ -1279,6 +1878,581 @@ def build_server(workspace: Workspace) -> MCPServer:
             )
         return _summarize(file, project, swipe=state)
 
+    # -- filters, labels, plugin state ----------------------------------------
+
+    @tool()
+    def set_layer_filter(
+        path: str, layer: str, expression: list[Any] | str | None = None
+    ) -> dict[str, Any]:
+        """Hide a layer's features that do not match a boolean expression.
+
+        This is the saved filter the app's Select by Expression → Filter layer
+        writes. The data is untouched; non-matching features are not drawn.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            layer: The layer's id or display name.
+            expression: A boolean MapLibre expression, as an array or a JSON
+                string, e.g. `[">=", ["get", "population"], 100000]` or
+                `["all", ["==", ["get", "state"], "TN"], [">", ["get", "pop"], 0]]`.
+                Omit it (or pass null) to clear the filter.
+
+        Returns:
+            The layer summary with the filter now set.
+        """
+        with edit(path) as (file, project):
+            summary = authoring.set_layer_filter(project, layer, expression)
+        return _summarize(file, project, layer=summary)
+
+    @tool()
+    def set_floor_picker(
+        path: str,
+        layer: str,
+        field: str | None = "level",
+        level: str | float | None = None,
+        mode: str | None = None,
+    ) -> dict[str, Any]:
+        """Link a multi-floor layer to the app's on-map floor picker.
+
+        The picker lists the floors found in `field` across every linked layer
+        and draws one floor, or a floor and the ones below it. It reads
+        OpenStreetMap `level` values ("0", "0;1", "-1-0"), numbers and IMDF
+        ordinals.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            layer: The layer's id or display name.
+            field: The property holding the floor. Pass null to unlink the layer.
+            level: The floor to show, e.g. "0" or -1. Applies to every linked
+                layer. Omit it to keep the floor already shown; pass mode "all"
+                to show every floor.
+            mode: "only" (the default for a level), "below" to also show the
+                floors under it, or "all".
+
+        Returns:
+            The layer summary with its `levelFilter`.
+        """
+        with edit(path) as (file, project):
+            summary = authoring.set_floor_picker(project, layer, field, level, mode=mode)
+        return _summarize(file, project, layer=summary)
+
+    @tool()
+    def set_labels(
+        path: str,
+        layer: str,
+        field: str | None = None,
+        expression: list[Any] | str | None = None,
+        enabled: bool | None = None,
+        placement: str | None = None,
+        size: float | None = None,
+        color: str | None = None,
+        halo_color: str | None = None,
+        halo_width: float | None = None,
+        min_zoom: float | None = None,
+        max_zoom: float | None = None,
+        allow_overlap: bool | None = None,
+        anchor: str | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Label a vector layer's features from a property or an expression.
+
+        Settings you omit keep the layer's current label settings, so a call
+        can restyle labels without restating the field.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            layer: The layer's id or display name.
+            field: Property whose value becomes the label text.
+            expression: MapLibre expression for the label text, overriding
+                `field`, e.g. `["concat", ["get", "name"], " (", ["get", "pop"], ")"]`.
+                An empty string clears it.
+            enabled: False hides the labels but keeps their settings, true
+                shows them. Omitted, they keep their current state (on for a
+                layer that had no labels).
+            placement: `point` (at the feature or centroid) or `line` (along
+                lines).
+            size: Text size in pixels.
+            color: Text color (CSS).
+            halo_color: Halo color drawn behind the text.
+            halo_width: Halo width in pixels.
+            min_zoom: Lowest zoom labels show at (0-24).
+            max_zoom: Highest zoom labels show at (0-24).
+            allow_overlap: Draw colliding labels instead of hiding them.
+            anchor: Where the text sits relative to its point: `center`,
+                `left`, `right`, `top`, `bottom`, `top-left`, `top-right`,
+                `bottom-left`, `bottom-right`.
+            options: Further settings by name: `offset_x`, `offset_y`,
+                `rotation`, `max_width`, `transform` (`none`, `uppercase`,
+                `lowercase`), `number_format`, `number_decimals`,
+                `number_locale`, `dedupe` (`off`, `unique`, `concatenate`),
+                and the data-defined `size_expression`, `color_expression`,
+                `opacity_expression`, `visibility_expression`,
+                `priority_expression`.
+
+        Returns:
+            The layer's full label settings after the change.
+        """
+        named = {
+            "placement": placement,
+            "size": size,
+            "color": color,
+            "halo_color": halo_color,
+            "halo_width": halo_width,
+            "min_zoom": min_zoom,
+            "max_zoom": max_zoom,
+            "allow_overlap": allow_overlap,
+            "anchor": anchor,
+        }
+        extra = dict(options or {})
+        clash = sorted(set(extra) & ({"field", "expression", "enabled"} | set(named)))
+        if clash:
+            raise ValueError(f"pass {clash} as arguments, not inside options")
+        with edit(path) as (file, project):
+            labels = authoring.set_labels(
+                project,
+                layer,
+                field,
+                expression=expression,
+                enabled=enabled,
+                **named,
+                **extra,
+            )
+        return _summarize(file, project, labels=labels)
+
+    @tool()
+    def set_plugin_state(
+        path: str,
+        plugin_id: str,
+        state: Any = None,
+        position: str | None = None,
+        activate: bool = True,
+        allow_unknown: bool = False,
+        clear: bool = False,
+    ) -> dict[str, Any]:
+        """Store a plugin's saved state in the project, as the app saves it.
+
+        Each plugin reads its own state shape when the project opens -- the
+        Time Slider (`maplibre-gl-time-slider`) its timeline config, a grid
+        plugin its resolution, and so on. Use `add_swipe`, `add_legend` and
+        `add_colorbar` for those three controls instead; they validate their
+        state. `list_catalog` lists the built-in plugin ids.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            plugin_id: A built-in plugin id, or an external plugin's id with
+                `allow_unknown`.
+            state: The plugin's settings object, as plain JSON. Omit it to
+                keep the stored settings and change only `position` or
+                `activate`.
+            position: Control corner: `top-left`, `top-right`, `bottom-left`,
+                or `bottom-right`.
+            activate: Start the plugin active when the project opens.
+            allow_unknown: Accept an id that is not a built-in plugin (one
+                loaded from a manifest URL).
+            clear: Remove the stored settings only; activation and position
+                are left as they were.
+
+        Returns:
+            The plugin id, whether it is active, its position, and its state.
+        """
+        with edit(path) as (file, project):
+            stored = authoring.set_plugin_state(
+                project,
+                plugin_id,
+                state,
+                position=position,
+                activate=activate,
+                allow_unknown=allow_unknown,
+                clear=clear,
+            )
+        return _summarize(file, project, plugin=stored)
+
+    # -- story map ------------------------------------------------------------
+
+    @tool()
+    def set_story_map(
+        path: str,
+        title: str | None = None,
+        subtitle: str | None = None,
+        byline: str | None = None,
+        footer: str | None = None,
+        theme: str | None = None,
+        show_markers: bool | None = None,
+        marker_color: str | None = None,
+        inset: bool | None = None,
+        inset_position: str | None = None,
+        hide_chapter_nav: bool | None = None,
+        start_slide: str | None = None,
+        end_slide: str | None = None,
+    ) -> dict[str, Any]:
+        """Set a story map's title block and presentation settings.
+
+        A story map is the scroll-driven narrative presented from Project →
+        Story Map; add its chapters with `add_story_chapter`.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            title: Story title.
+            subtitle: Subtitle under the title.
+            byline: Author line.
+            footer: Closing text.
+            theme: `light` or `dark`.
+            show_markers: Drop a marker at each chapter's location.
+            marker_color: Marker color (CSS).
+            inset: Show an overview inset map.
+            inset_position: Inset corner: `top-left`, `top-right`,
+                `bottom-left`, or `bottom-right`.
+            hide_chapter_nav: Start with the chapter list hidden.
+            start_slide: Intro slide: `none`, `blank`, `black`, `global`, or
+                `adjacent`.
+            end_slide: Closing slide, same choices as `start_slide`.
+
+        Returns:
+            The story settings and each chapter's id and title.
+        """
+        with edit(path) as (file, project):
+            story = authoring.set_story_map(
+                project,
+                title=title,
+                subtitle=subtitle,
+                byline=byline,
+                footer=footer,
+                theme=theme,
+                show_markers=show_markers,
+                marker_color=marker_color,
+                inset=inset,
+                inset_position=inset_position,
+                hide_chapter_nav=hide_chapter_nav,
+                start_slide=start_slide,
+                end_slide=end_slide,
+            )
+        return _summarize(file, project, storymap=story)
+
+    @tool()
+    def add_story_chapter(
+        path: str,
+        title: str,
+        description: str = "",
+        center: list[float] | None = None,
+        zoom: float | None = None,
+        pitch: float | None = None,
+        bearing: float | None = None,
+        image: str | None = None,
+        alignment: str = "left",
+        hidden: bool = False,
+        map_animation: str = "flyTo",
+        rotate_animation: bool = False,
+        on_enter: list[dict[str, Any]] | None = None,
+        on_exit: list[dict[str, Any]] | None = None,
+        index: int | None = None,
+    ) -> dict[str, Any]:
+        """Add a chapter to the project's story map.
+
+        A camera value you omit is taken from the project's saved view.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            title: Chapter heading.
+            description: Chapter body text.
+            center: Camera target `[lng, lat]`.
+            zoom: Camera zoom (0-24).
+            pitch: Camera tilt in degrees (0-85).
+            bearing: Camera rotation in degrees.
+            image: Image URL shown in the chapter panel.
+            alignment: Text panel position: `left`, `center`, `right`, or
+                `full`.
+            hidden: Hide the text panel while still moving the map.
+            map_animation: `flyTo`, `easeTo`, or `jumpTo`.
+            rotate_animation: Slowly rotate the camera after arriving.
+            on_enter: Layer opacity changes on entering the chapter, as
+                `{"layer": <id or name>, "opacity": 0-1, "duration": ms}`.
+            on_exit: Layer opacity changes on leaving the chapter.
+            index: 0-based position to insert at; appended when omitted.
+
+        Returns:
+            The chapter that was added, including its id.
+        """
+        with edit(path) as (file, project):
+            chapter = authoring.add_story_chapter(
+                project,
+                title,
+                description=description,
+                center=center,
+                zoom=zoom,
+                pitch=pitch,
+                bearing=bearing,
+                image=image,
+                alignment=alignment,
+                hidden=hidden,
+                map_animation=map_animation,
+                rotate_animation=rotate_animation,
+                on_enter=on_enter,
+                on_exit=on_exit,
+                index=index,
+            )
+        return _summarize(file, project, chapter=chapter)
+
+    @tool()
+    def remove_story_chapter(path: str, chapter: str | int) -> dict[str, Any]:
+        """Remove a story chapter.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            chapter: The chapter's id, title, or 0-based index.
+
+        Returns:
+            The story settings and the remaining chapters.
+        """
+        with edit(path) as (file, project):
+            story = authoring.remove_story_chapter(project, chapter)
+        return _summarize(file, project, storymap=story)
+
+    @tool()
+    def move_story_chapter(path: str, chapter: str | int, index: int) -> dict[str, Any]:
+        """Reorder a story chapter.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            chapter: The chapter's id, title, or 0-based index.
+            index: The 0-based position to move it to.
+
+        Returns:
+            The story settings and the chapters in their new order.
+        """
+        with edit(path) as (file, project):
+            story = authoring.move_story_chapter(project, chapter, index)
+        return _summarize(file, project, storymap=story)
+
+    @tool()
+    def add_bookmark(
+        path: str,
+        name: str,
+        center: list[float] | None = None,
+        zoom: float | None = None,
+        pitch: float | None = None,
+        bearing: float | None = None,
+        folder: str | None = None,
+        visible_layers: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Add a saved map view to the project's Bookmarks panel.
+
+        A camera value you omit is taken from the project's saved view.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            name: Bookmark name.
+            center: Camera target `[lng, lat]`.
+            zoom: Camera zoom (0-24).
+            pitch: Camera tilt in degrees (0-85).
+            bearing: Camera rotation in degrees.
+            folder: A folder id or name to file it under; a new name creates
+                the folder.
+            visible_layers: Layer ids or names to show when the bookmark is
+                opened; the others are hidden. Omit to leave visibility alone.
+
+        Returns:
+            The bookmark that was added, including its id.
+        """
+        with edit(path) as (file, project):
+            bookmark = authoring.add_bookmark(
+                project,
+                name,
+                center=center,
+                zoom=zoom,
+                pitch=pitch,
+                bearing=bearing,
+                folder=folder,
+                visible_layers=visible_layers,
+            )
+        return _summarize(file, project, bookmark=bookmark)
+
+    @tool()
+    def remove_bookmark(path: str, bookmark: str | int) -> dict[str, Any]:
+        """Remove a bookmark.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            bookmark: The bookmark's id, name, or 0-based index.
+
+        Returns:
+            The remaining bookmarks.
+        """
+        with edit(path) as (file, project):
+            bookmarks = authoring.remove_bookmark(project, bookmark)
+        return _summarize(file, project, bookmarks=bookmarks)
+
+    # -- layer groups, dashboards, print layout ------------------------------
+
+    @tool()
+    def add_layer_group(
+        path: str,
+        name: str,
+        layers: list[str] | None = None,
+        parent: str | None = None,
+        collapsed: bool = False,
+        visible: bool = True,
+        opacity: float = 1.0,
+    ) -> dict[str, Any]:
+        """Add a group (folder) to the Layers panel.
+
+        A group's visibility and opacity apply on top of each member's own.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            name: Group name.
+            layers: Layer ids or names to move into the group.
+            parent: A group id or name to nest this group in.
+            collapsed: Start collapsed in the panel.
+            visible: Group visibility.
+            opacity: Group opacity, 0-1.
+
+        Returns:
+            The new group, including its id and member layer ids.
+        """
+        with edit(path) as (file, project):
+            group = authoring.add_layer_group(
+                project,
+                name,
+                parent=parent,
+                layers=layers,
+                collapsed=collapsed,
+                visible=visible,
+                opacity=opacity,
+            )
+        return _summarize(file, project, layerGroup=group)
+
+    @tool()
+    def set_layer_group(path: str, layers: list[str], group: str | None = None) -> dict[str, Any]:
+        """Move layers into a Layers panel group, or out of every group.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            layers: Layer ids or names.
+            group: A group id or name; null ungroups the layers.
+
+        Returns:
+            The project's groups with their member layer ids.
+        """
+        with edit(path) as (file, project):
+            groups = authoring.set_layer_group(project, layers, group)
+        return _summarize(file, project, layerGroups=groups)
+
+    @tool()
+    def remove_layer_group(path: str, group: str) -> dict[str, Any]:
+        """Remove a Layers panel group. Its layers and subgroups are kept.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            group: The group's id or name.
+
+        Returns:
+            The remaining groups.
+        """
+        with edit(path) as (file, project):
+            groups = authoring.remove_layer_group(project, group)
+        return _summarize(file, project, layerGroups=groups)
+
+    @tool()
+    def add_dashboard_widget(
+        path: str,
+        layer: str,
+        widget_type: str,
+        title: str | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Add a chart or summary widget to the Dashboard panel.
+
+        Widgets read a vector layer's attributes and follow its selection.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            layer: The layer's id or name.
+            widget_type: `histogram`, `scatter`, `bar`, `line`, `box`, `pie`,
+                `indicator`, `selector`, or `list`.
+            title: Widget title.
+            options: Type-specific settings: `field` (histogram, box,
+                indicator, selector), `x_field`/`y_field` (scatter, line),
+                `category`/`aggregation` (`count`, `sum`, `mean`)/
+                `value_field` (bar, pie), `bins` (1-50), `color` (`#rrggbb`),
+                `indicator_aggregation` (`count`, `sum`, `mean`, `min`, `max`,
+                `median`), `prefix`, `suffix`, `multiple` (selector),
+                `list_fields`, `sort_by`, `sort_dir`, `limit` (list).
+
+        Returns:
+            The widget that was added, including its id.
+        """
+        opts = dict(options or {})
+        if title is not None:
+            opts["title"] = title
+        if "widget_id" in opts or "widgetId" in opts:
+            raise ValueError("options cannot set the widget id")
+        if {"project", "layer", "layer_id", "widget_type"} & opts.keys():
+            raise ValueError("options cannot override project, layer, layer_id, or widget_type")
+        with edit(path) as (file, project):
+            widget = authoring.add_dashboard_widget(project, layer, widget_type, **opts)
+        return _summarize(file, project, widget=widget)
+
+    @tool()
+    def remove_dashboard_widget(path: str, widget: str | int) -> dict[str, Any]:
+        """Remove a Dashboard panel widget.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            widget: The widget's id, title, or 0-based index.
+
+        Returns:
+            The remaining dashboard.
+        """
+        with edit(path) as (file, project):
+            dashboard = authoring.remove_dashboard_widget(project, widget)
+        return _summarize(file, project, dashboard=dashboard)
+
+    @tool()
+    def set_dashboard_columns(path: str, columns: int) -> dict[str, Any]:
+        """Set how many columns the Dashboard panel lays widgets out in.
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            columns: 1-6.
+
+        Returns:
+            The dashboard.
+        """
+        with edit(path) as (file, project):
+            dashboard = authoring.set_dashboard_columns(project, columns)
+        return _summarize(file, project, dashboard=dashboard)
+
+    @tool()
+    def set_print_layout(
+        path: str, settings: dict[str, Any], reset: bool = False
+    ) -> dict[str, Any]:
+        """Set the Print Layout composer's page, title, and map furniture.
+
+        Only the settings given change. Common ones: `title`, `subtitle`,
+        `paper_size` (`a4`, `a3`, `letter`, `legal`, `tabloid`, `fullhd`,
+        `hd`, `uhd4k`, `square`, `custom`), `orientation` (`portrait`,
+        `landscape`), `export_dpi` (72, 150, 300), `show_legend`,
+        `show_scale_bar`, `show_north_arrow`, `show_footer`/`footer_text`,
+        `capture_mode` (`viewport`, `extent`) with `extent_bbox`
+        `[w, s, e, n]`, `show_data_table`/`table_layer_id`,
+        `show_data_chart`/`chart_layer_id`, and `atlas_enabled`/
+        `atlas_layer_id` (layer settings take an id or name).
+
+        Args:
+            path: Path to the `.geolibre.json` file.
+            settings: Settings to change, `snake_case` or `camelCase`.
+            reset: Start from the app's defaults instead of the stored
+                settings.
+
+        Returns:
+            The stored Print Layout settings.
+        """
+        if {"project", "reset"} & settings.keys():
+            raise ValueError("settings cannot override project or reset")
+        with edit(path) as (file, project):
+            layout = authoring.set_print_layout(project, reset=reset, **dict(settings))
+        return _summarize(file, project, printLayout=layout)
+
     # -- export ---------------------------------------------------------------
 
     @tool()
@@ -1289,6 +2463,8 @@ def build_server(workspace: Workspace) -> MCPServer:
         width: str = "100%",
         height: str = "800px",
         app_url: str | None = None,
+        layout: str | None = None,
+        theme: str | None = None,
         overwrite: bool = False,
     ) -> dict[str, Any]:
         """Turn the map into a single HTML file anyone can open in a browser.
@@ -1310,6 +2486,8 @@ def build_server(workspace: Workspace) -> MCPServer:
             height: CSS height of the embedded map.
             app_url: Base URL of the GeoLibre app to embed. Defaults to the
                 hosted viewer; pass a self-hosted deployment to pin a version.
+            layout: Optional viewer chrome mode: `embed`, `full`, or `maponly`.
+            theme: Optional UI color scheme: `light` or `dark`.
             overwrite: Replace the file if it already exists.
 
         Returns:
@@ -1321,7 +2499,13 @@ def build_server(workspace: Workspace) -> MCPServer:
         )
         project = authoring.load_project(file)
         html = render_project_html(
-            project, title=title, width=width, height=height, app_url=app_url
+            project,
+            title=title,
+            width=width,
+            height=height,
+            app_url=app_url,
+            layout=layout,
+            theme=theme,
         )
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text(html, encoding="utf-8")
@@ -1330,6 +2514,19 @@ def build_server(workspace: Workspace) -> MCPServer:
             "sourceProject": str(file),
             "bytes": len(html.encode("utf-8")),
         }
+
+    register_preview_tools(
+        server.resource,
+        tool,
+        workspace,
+        preview_sessions,
+        show_map_html=lambda: SHOW_MAP_HTML,
+        missing_resource_error=ResourceError,
+        structured_tool_result=lambda payload: CallToolResult(
+            content=[], structured_content=payload
+        ),
+    )
+    register_live_tools(tool, workspace, load_geojson)
 
     return server
 
@@ -1366,7 +2563,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         workspace = Workspace(args.root)
-    except WorkspaceError as exc:
+        server = build_server(workspace)
+    except ValueError as exc:
         # stdout carries the protocol on stdio, so diagnostics go to stderr.
         print(f"geolibre-mcp: {exc}", file=sys.stderr)
         return 2
@@ -1374,7 +2572,7 @@ def main(argv: list[str] | None = None) -> int:
         f"geolibre-mcp {__version__} serving {os.pathsep.join(str(r) for r in workspace.roots)}",
         file=sys.stderr,
     )
-    build_server(workspace).run(transport=args.transport)
+    server.run(transport=args.transport)
     return 0
 
 

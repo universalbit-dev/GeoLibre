@@ -1,29 +1,43 @@
-import { act, fireEvent, render, screen, useAppStore, within } from "./helpers/dom";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  useAppStore,
+  useDesktopSettingsStore,
+  within,
+} from "./helpers/dom";
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import { createElement } from "react";
 import { geojsonLayer } from "./helpers/layer-fixtures";
 
 // Loaded after the harness so its CSS imports and Vite globals are handled.
 const { LayerPanel } = await import("../apps/geolibre-desktop/src/components/panels/LayerPanel");
+const { useLayerRefresh } =
+  await import("../apps/geolibre-desktop/src/components/panels/layer-panel/useLayerRefresh");
 
 const noop = () => {};
 
-/** Render the Layers panel with no map behind it (`mapControllerRef` is null). */
+/** Render the Layers panel with the same shell-owned refresh hook. */
+function LayerPanelHarness() {
+  const refresh = useLayerRefresh({ isCollapsed: false });
+  return createElement(LayerPanel, {
+    themeMode: "light",
+    mapControllerRef: { current: null },
+    refresh,
+    onResizeStart: noop,
+    geometryEditLayerId: null,
+    onToggleGeometryEdit: noop,
+    onCancelGeometryEdit: noop,
+    onMaterializeDuckDBLayer: noop,
+    onOpenRasterStylePanel: noop,
+    onOpenRasterSubset: noop,
+  });
+}
+
 function renderLayerPanel() {
-  return render(
-    createElement(LayerPanel, {
-      themeMode: "light",
-      mapControllerRef: { current: null },
-      onResizeStart: noop,
-      geometryEditLayerId: null,
-      onToggleGeometryEdit: noop,
-      onCancelGeometryEdit: noop,
-      onMaterializeDuckDBLayer: noop,
-      onOpenRasterStylePanel: noop,
-      onOpenRasterSubset: noop,
-    }),
-  );
+  return render(createElement(LayerPanelHarness));
 }
 
 /** The rendered layer rows, top to bottom, as their displayed names. */
@@ -42,6 +56,38 @@ function row(name: string): HTMLElement {
 
 function layer(id: string) {
   return useAppStore.getState().layers.find((entry) => entry.id === id);
+}
+
+/** Supply hit testing and capture, which the non-layout DOM cannot perform. */
+function pointerDrag(t: TestContext, name: string) {
+  const handle = within(row(name)).getByRole("button", { name: `Drag ${name} to reorder` });
+  let hit: Element | null = null;
+  let captured = false;
+  Object.assign(handle, {
+    setPointerCapture: () => {
+      captured = true;
+    },
+    hasPointerCapture: () => captured,
+    releasePointerCapture: () => {
+      captured = false;
+    },
+  });
+  t.mock.method(document, "elementFromPoint", () => hit);
+  const send = (type: string, x: number, target: Element | null = hit) => {
+    hit = target;
+    fireEvent(
+      handle,
+      new PointerEvent(type, {
+        bubbles: true,
+        pointerId: 1,
+        isPrimary: true,
+        button: 0,
+        clientX: x,
+        clientY: 20,
+      }),
+    );
+  };
+  return { send };
 }
 
 describe("LayerPanel", () => {
@@ -70,6 +116,72 @@ describe("LayerPanel", () => {
     assert.equal(screen.queryByText("Hover tooltips"), null);
   });
 
+  // Issue #3474: the empty-panel hint must not point at a menu the deployment
+  // policy withheld.
+  it("shows the full empty-panel hint under the default grant", () => {
+    useAppStore.getState().newProject({ name: "Empty" });
+    renderLayerPanel();
+    assert.ok(screen.getByText("No data layers. Add data from the toolbar."));
+  });
+
+  it("drops the Add data pointer when data:add is withheld", () => {
+    useAppStore.getState().newProject({ name: "Empty" });
+    useAppStore.getState().setDeploymentCapabilities([]);
+    renderLayerPanel();
+    assert.ok(screen.getByText("No data layers."));
+  });
+
+  it("drops the Basemaps pointer when the profile hides the Basemaps plugin", () => {
+    useAppStore.getState().newProject({ name: "Empty" });
+    const settings = useDesktopSettingsStore.getState().desktopSettings;
+    useDesktopSettingsStore.setState({
+      desktopSettings: {
+        ...settings,
+        uiProfile: {
+          ...settings.uiProfile,
+          enabled: true,
+          level: "beginner",
+          hiddenMenus: [],
+          hiddenPlugins: ["maplibre-gl-basemap-control"],
+        },
+      },
+    });
+    renderLayerPanel();
+    assert.ok(screen.getByText("No layers yet. Add your own data via the Add data menu."));
+  });
+
+  it("drops the Add data pointer in the read-only viewer layout", () => {
+    const original = window.location.href;
+    window.history.replaceState(null, "", "/?layout=viewer");
+    try {
+      useAppStore.getState().newProject({ name: "Empty" });
+      renderLayerPanel();
+      assert.ok(screen.getByText("No data layers."));
+    } finally {
+      window.history.replaceState(null, "", original);
+    }
+  });
+
+  it("drops the Plugins pointer from the beginner hint when plugins:install is withheld", () => {
+    useAppStore.getState().newProject({ name: "Empty" });
+    useAppStore.getState().setDeploymentCapabilities(["data:add"]);
+    const settings = useDesktopSettingsStore.getState().desktopSettings;
+    useDesktopSettingsStore.setState({
+      desktopSettings: {
+        ...settings,
+        uiProfile: {
+          ...settings.uiProfile,
+          enabled: true,
+          level: "beginner",
+          hiddenMenus: [],
+        },
+      },
+    });
+    renderLayerPanel();
+    assert.ok(screen.getByText("No layers yet. Add your own data via the Add data menu."));
+    assert.equal(screen.queryByText(/Plugins → Basemaps/), null);
+  });
+
   it("lists the store's layers with the topmost map layer first", () => {
     useAppStore.setState({
       layers: [
@@ -80,6 +192,94 @@ describe("LayerPanel", () => {
     renderLayerPanel();
 
     // The store keeps draw order (last = top), the panel shows top first.
+    assert.deepEqual(rowNames(), ["Parks", "Rivers"]);
+  });
+
+  it("reorders using captured pointer movement in both directions", (t) => {
+    useAppStore.setState({
+      layers: [
+        geojsonLayer({ id: "rivers", name: "Rivers" }),
+        geojsonLayer({ id: "parks", name: "Parks" }),
+      ],
+    });
+    renderLayerPanel();
+    const drag = pointerDrag(t, "Rivers");
+    drag.send("pointerdown", 10);
+    drag.send("pointermove", 30, row("Parks"));
+    drag.send("pointerup", 30);
+    assert.deepEqual(rowNames(), ["Rivers", "Parks"]);
+    assert.deepEqual(
+      useAppStore.getState().layers.map((layer) => layer.id),
+      ["parks", "rivers"],
+    );
+    drag.send("pointerdown", 10);
+    drag.send("pointermove", 30, row("Parks"));
+    drag.send("pointerup", 30);
+    assert.deepEqual(rowNames(), ["Parks", "Rivers"]);
+  });
+
+  it("does not reorder on a click, cancelled drag, or release outside the list", (t) => {
+    useAppStore.setState({
+      layers: [
+        geojsonLayer({ id: "rivers", name: "Rivers" }),
+        geojsonLayer({ id: "parks", name: "Parks" }),
+      ],
+    });
+    renderLayerPanel();
+    const drag = pointerDrag(t, "Rivers");
+    drag.send("pointerdown", 10);
+    drag.send("pointerup", 11, row("Parks"));
+    assert.deepEqual(rowNames(), ["Parks", "Rivers"]);
+    drag.send("pointerdown", 10);
+    drag.send("pointermove", 30, row("Parks"));
+    drag.send("pointercancel", 30);
+    drag.send("pointerup", 30);
+    assert.deepEqual(rowNames(), ["Parks", "Rivers"]);
+    drag.send("pointerdown", 10);
+    drag.send("pointermove", 30, row("Parks"));
+    drag.send("pointerup", 30, document.body);
+    assert.deepEqual(rowNames(), ["Parks", "Rivers"]);
+  });
+
+  it("moves selected layers together when dragging one of their handles", (t) => {
+    useAppStore.setState({
+      layers: [
+        geojsonLayer({ id: "rivers", name: "Rivers" }),
+        geojsonLayer({ id: "parks", name: "Parks" }),
+        geojsonLayer({ id: "roads", name: "Roads" }),
+      ],
+    });
+    renderLayerPanel();
+    fireEvent.click(row("Rivers"));
+    fireEvent.click(row("Parks"), { ctrlKey: true });
+    const drag = pointerDrag(t, "Rivers");
+    drag.send("pointerdown", 10);
+    drag.send("pointermove", 30, row("Roads"));
+    drag.send("pointerup", 30);
+    assert.deepEqual(rowNames(), ["Parks", "Rivers", "Roads"]);
+  });
+
+  it("drops into a collapsed group and back out onto an ungrouped row", (t) => {
+    useAppStore.setState({
+      layers: [
+        geojsonLayer({ id: "rivers", name: "Rivers" }),
+        geojsonLayer({ id: "parks", name: "Parks" }),
+      ],
+      layerGroups: [{ id: "group", name: "Folder", collapsed: true, visible: true, opacity: 1 }],
+    });
+    renderLayerPanel();
+    const drag = pointerDrag(t, "Rivers");
+    drag.send("pointerdown", 10);
+    drag.send("pointermove", 30, screen.getByTestId("layer-group-header"));
+    drag.send("pointerup", 30);
+    assert.equal(layer("rivers")?.groupId, "group");
+    assert.deepEqual(rowNames(), ["Parks"]);
+    act(() => useAppStore.getState().toggleLayerGroupCollapsed("group"));
+    const outward = pointerDrag(t, "Rivers");
+    outward.send("pointerdown", 10);
+    outward.send("pointermove", 30, row("Parks"));
+    outward.send("pointerup", 30);
+    assert.equal(layer("rivers")?.groupId ?? null, null);
     assert.deepEqual(rowNames(), ["Parks", "Rivers"]);
   });
 
@@ -108,6 +308,48 @@ describe("LayerPanel", () => {
     assert.equal(layer("parks")?.visible, true);
   });
 
+  it("disables the eye and opacity of a host-locked layer for a guest (#3477)", () => {
+    useAppStore.setState({
+      layers: [
+        geojsonLayer({ id: "historic", name: "Historic sites" }),
+        geojsonLayer({ id: "worship", name: "Places of worship" }),
+      ],
+    });
+    useAppStore.getState().setCollaboration({
+      isActive: true,
+      role: "guest",
+      mode: "co-edit",
+      clientId: "guest-1",
+      participants: [
+        {
+          clientId: "guest-1",
+          displayName: "Guest",
+          color: "#ff0000",
+          role: "guest",
+          editOverride: null,
+        },
+      ],
+      lockedLayerIds: ["historic"],
+    });
+    renderLayerPanel();
+
+    const lockedEye = within(row("Historic sites")).getByRole("button", { name: "Hide layer" });
+    assert.equal((lockedEye as HTMLButtonElement).disabled, true);
+    fireEvent.click(lockedEye);
+    assert.equal(layer("historic")?.visible, true);
+    assert.equal(
+      within(row("Historic sites")).getByRole("slider").getAttribute("data-disabled"),
+      "",
+    );
+
+    const openEye = within(row("Places of worship")).getByRole("button", { name: "Hide layer" });
+    assert.equal((openEye as HTMLButtonElement).disabled, false);
+    assert.equal(
+      within(row("Places of worship")).getByRole("slider").hasAttribute("data-disabled"),
+      false,
+    );
+  });
+
   it("renames a layer on double-click and Enter", () => {
     useAppStore.setState({ layers: [geojsonLayer({ id: "parks", name: "Parks" })] });
     renderLayerPanel();
@@ -120,6 +362,15 @@ describe("LayerPanel", () => {
     assert.equal(layer("parks")?.name, "City parks");
     assert.deepEqual(rowNames(), ["City parks"]);
     assert.equal(screen.queryAllByRole("textbox", { name: /^Rename / }).length, 0);
+  });
+
+  it("starts a rename with F2 on the layer's name button", () => {
+    useAppStore.setState({ layers: [geojsonLayer({ id: "parks", name: "Parks" })] });
+    renderLayerPanel();
+
+    fireEvent.keyDown(within(row("Parks")).getByRole("button", { name: "Parks" }), { key: "F2" });
+
+    assert.ok(screen.getByRole("textbox", { name: "Rename Parks" }));
   });
 
   it("keeps the old name when a rename is cancelled with Escape", () => {
@@ -159,8 +410,58 @@ describe("LayerPanel", () => {
     fireEvent.click(row("Rivers"));
 
     assert.equal(useAppStore.getState().selectedLayerId, "rivers");
-    assert.equal(row("Rivers").getAttribute("aria-pressed"), "true");
-    assert.equal(row("Parks").getAttribute("aria-pressed"), "false");
+    // The selection state lives on the row's name button, not the card: the
+    // card holds the row's other controls, so it must not be a button too.
+    const selectButton = (name: string) => within(row(name)).getByRole("button", { name });
+    assert.equal(selectButton("Rivers").getAttribute("aria-pressed"), "true");
+    assert.equal(selectButton("Parks").getAttribute("aria-pressed"), "false");
+    assert.equal(row("Rivers").getAttribute("role"), "listitem");
+    assert.equal(row("Rivers").hasAttribute("tabindex"), false);
+  });
+
+  it("selects a layer from its name button, the row's keyboard target", () => {
+    useAppStore.setState({
+      layers: [
+        geojsonLayer({ id: "rivers", name: "Rivers" }),
+        geojsonLayer({ id: "parks", name: "Parks" }),
+      ],
+    });
+    renderLayerPanel();
+
+    // Enter or Space on a native button dispatches this click.
+    fireEvent.click(within(row("Parks")).getByRole("button", { name: "Parks" }));
+
+    assert.equal(useAppStore.getState().selectedLayerId, "parks");
+    assert.equal(
+      within(row("Parks")).getByRole("button", { name: "Parks" }).getAttribute("aria-pressed"),
+      "true",
+    );
+  });
+
+  it("labels each row with its depth in the layer list", () => {
+    useAppStore.setState({
+      layers: [
+        geojsonLayer({ id: "rivers", name: "Rivers", groupId: "water" }),
+        geojsonLayer({ id: "parks", name: "Parks" }),
+      ],
+      layerGroups: [
+        {
+          id: "water",
+          name: "Water",
+          visible: true,
+          opacity: 1,
+          collapsed: false,
+        },
+      ],
+    });
+    renderLayerPanel();
+
+    assert.ok(screen.getByRole("list", { name: "Layers" }));
+    assert.equal(row("Parks").getAttribute("aria-level"), "1");
+    assert.equal(row("Rivers").getAttribute("aria-level"), "2");
+    const header = screen.getByTestId("layer-group-header");
+    assert.equal(header.getAttribute("role"), "listitem");
+    assert.equal(header.getAttribute("aria-level"), "1");
   });
 
   it("moves a layer up the draw order", () => {
@@ -181,6 +482,76 @@ describe("LayerPanel", () => {
     assert.deepEqual(rowNames(), ["Rivers", "Parks"]);
   });
 
+  it("deletes the active layer with Delete and confirms the removal prompt with Delete", () => {
+    useAppStore.setState({
+      layers: [geojsonLayer({ id: "parks", name: "Parks" })],
+      selectedLayerId: "parks",
+    });
+    renderLayerPanel();
+
+    fireEvent.keyDown(within(row("Parks")).getByRole("button", { name: "Parks" }), {
+      key: "Delete",
+    });
+    const dialog = screen.getByRole("dialog", { name: "Remove layer?" });
+    assert.equal(layer("parks")?.name, "Parks");
+    assert.equal(document.activeElement, within(dialog).getByRole("button", { name: "Remove" }));
+
+    fireEvent.keyDown(within(dialog).getByRole("button", { name: "Remove" }), { key: "Delete" });
+    assert.equal(layer("parks"), undefined);
+    assert.equal(screen.queryByRole("dialog", { name: "Remove layer?" }), null);
+  });
+
+  it("requires an unmodified, non-repeating Delete to confirm layer removal", () => {
+    useAppStore.setState({
+      layers: [geojsonLayer({ id: "parks", name: "Parks" })],
+      selectedLayerId: "parks",
+    });
+    renderLayerPanel();
+
+    fireEvent.keyDown(within(row("Parks")).getByRole("button", { name: "Parks" }), {
+      key: "Delete",
+    });
+    const dialog = screen.getByRole("dialog", { name: "Remove layer?" });
+    const remove = within(dialog).getByRole("button", { name: "Remove" });
+
+    fireEvent.keyDown(remove, { key: "Delete", repeat: true });
+    fireEvent.keyDown(remove, { key: "Delete", shiftKey: true });
+    fireEvent.keyDown(within(dialog).getByRole("button", { name: "Cancel" }), { key: "Delete" });
+    fireEvent.keyDown(dialog, { key: "Delete" });
+    assert.equal(layer("parks")?.name, "Parks");
+
+    fireEvent.keyDown(remove, { key: "Delete" });
+    assert.equal(layer("parks"), undefined);
+  });
+
+  it("ignores Delete pressed outside the layer panel", () => {
+    useAppStore.setState({
+      layers: [geojsonLayer({ id: "parks", name: "Parks" })],
+      selectedLayerId: "parks",
+    });
+    renderLayerPanel();
+
+    fireEvent.keyDown(document.body, { key: "Delete" });
+
+    assert.equal(screen.queryByRole("dialog", { name: "Remove layer?" }), null);
+    assert.equal(layer("parks")?.name, "Parks");
+  });
+
+  it("does not open the removal prompt while typing in a text field", () => {
+    useAppStore.setState({
+      layers: [geojsonLayer({ id: "parks", name: "Parks" })],
+      selectedLayerId: "parks",
+    });
+    renderLayerPanel();
+    const input = document.createElement("input");
+    document.body.append(input);
+
+    fireEvent.keyDown(input, { key: "Delete" });
+
+    assert.equal(screen.queryByRole("dialog", { name: "Remove layer?" }), null);
+    input.remove();
+  });
+
   it("keeps the metadata dialog in step with the live layer", () => {
     useAppStore.setState({
       layers: [geojsonLayer({ id: "parks", name: "Parks", metadata: { featureCount: 3 } })],
@@ -189,7 +560,7 @@ describe("LayerPanel", () => {
 
     fireEvent.click(within(row("Parks")).getByRole("button", { name: "Metadata" }));
     let dialog = screen.getByRole("dialog");
-    within(dialog).getByText("Parks Metadata");
+    within(dialog).getByText("Parks metadata");
 
     // A rename and a metadata change made while the dialog is open (the row's
     // rename, a refresh) show up in it rather than the snapshot taken on open.
@@ -200,7 +571,7 @@ describe("LayerPanel", () => {
       });
     });
     dialog = screen.getByRole("dialog");
-    within(dialog).getByText("City parks Metadata");
+    within(dialog).getByText("City parks metadata");
     const json = JSON.parse(dialog.querySelector("pre")?.textContent ?? "{}");
     assert.equal(json.layerName, "City parks");
     assert.equal(json.featureCount, 5);

@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { GeoLibreProject } from "@geolibre/core";
-import { createEmptyProject } from "@geolibre/core";
+import { DEFAULT_LAYER_STYLE, createEmptyProject } from "@geolibre/core";
 import {
   buildProjectHtml,
   DEFAULT_VIEWER_BASE_URL,
   resolveViewerBaseUrl,
+  viewerChromeParams,
 } from "../apps/geolibre-desktop/src/lib/html-export";
+import { parseInlineProjectFragment } from "../apps/geolibre-desktop/src/lib/inline-project-fragment";
 
 // A minimal project that only exercises the fields the HTML builder touches.
 const PROJECT = {
@@ -55,12 +57,45 @@ describe("buildProjectHtml", () => {
       source: { requestHeaders: { Authorization: "Bearer html-egress-secret" } },
       visible: true,
       opacity: 1,
-      style: {},
+      style: { ...DEFAULT_LAYER_STYLE },
       metadata: {},
     });
     const html = buildProjectHtml({ project, title: project.name });
     assert.ok(!html.includes("html-egress-secret"));
     assert.match(html, /"apiKeys":\{\}/);
+  });
+
+  it("drops fields marked excluded from both inlined payloads (#3697)", () => {
+    const project = createEmptyProject("Private map");
+    project.layers.push({
+      id: "people",
+      name: "People",
+      type: "geojson",
+      source: { type: "geojson" },
+      visible: true,
+      opacity: 1,
+      style: { ...DEFAULT_LAYER_STYLE },
+      metadata: {},
+      fieldVisibility: { ssn: "excluded" },
+      geojson: {
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            geometry: { type: "Point", coordinates: [0, 0] },
+            properties: { name: "A", ssn: "SECRET-123-45" },
+          },
+        ],
+      },
+    });
+    const html = buildProjectHtml({ project, title: project.name });
+    assert.ok(!html.includes("SECRET-123-45"));
+    const fragment = html.match(/#geolibreProject=([A-Za-z0-9_-]+)/);
+    assert.ok(fragment, "the inline fragment is present");
+    const inlined = parseInlineProjectFragment(`geolibreProject=${fragment[1]}`);
+    assert.deepEqual(inlined?.layers[0].geojson?.features[0].properties, { name: "A" });
+    // The caller's project is not mutated.
+    assert.equal(project.layers[0].geojson?.features[0].properties?.ssn, "SECRET-123-45");
   });
 
   it("defaults the app URL to the hosted viewer", () => {
@@ -103,7 +138,6 @@ describe("buildProjectHtml", () => {
     const html = buildProjectHtml({
       project: PROJECT,
       title: "T",
-      // eslint-disable-next-line no-script-url
       appUrl: "javascript:alert(1)",
     });
     assert.ok(!html.includes("javascript:alert(1)"));
@@ -178,6 +212,74 @@ describe("buildProjectHtml", () => {
     // Dangerous permissions must NOT be present.
     assert.ok(!html.includes("allow-top-navigation"));
     assert.ok(!html.includes("allow-popups"));
+  });
+});
+
+describe("viewerChromeParams (#2764)", () => {
+  it("carries the layout flags, theme and a collapsed Layers panel", () => {
+    assert.deepEqual(
+      viewerChromeParams("?embed=1&layout=embed&theme=light&foo=1", {
+        themeMode: "dark",
+        layersCollapsed: true,
+      }),
+      [
+        ["layout", "embed"],
+        ["panels", "collapsed"],
+        ["theme", "dark"],
+      ],
+    );
+    assert.deepEqual(viewerChromeParams("?maponly=1&toolbar=hidden"), [
+      ["maponly", "1"],
+      ["toolbar", "hidden"],
+    ]);
+  });
+
+  it("carries the per-element chrome toggles", () => {
+    assert.deepEqual(viewerChromeParams("?layerPanel=hidden&statusBar=hidden&stylePanel=visible"), [
+      ["layerPanel", "hidden"],
+      ["stylePanel", "visible"],
+      ["statusBar", "hidden"],
+    ]);
+  });
+
+  it("drops a launch-time panels=collapsed the user has since expanded", () => {
+    assert.deepEqual(viewerChromeParams("?panels=collapsed", { layersCollapsed: false }), []);
+  });
+
+  it("lets a collapsed Layers panel replace a non-hidden panels value", () => {
+    assert.deepEqual(viewerChromeParams("?panels=visible", { layersCollapsed: true }), [
+      ["panels", "collapsed"],
+    ]);
+  });
+
+  it("treats a falsy maponly as panels shown", () => {
+    assert.deepEqual(viewerChromeParams("?maponly=false", { layersCollapsed: true }), [
+      ["maponly", "false"],
+      ["panels", "collapsed"],
+    ]);
+  });
+
+  it("does not collapse panels that are hidden", () => {
+    assert.deepEqual(viewerChromeParams("?maponly", { layersCollapsed: true }), [["maponly", ""]]);
+    assert.deepEqual(viewerChromeParams("?panels=hidden", { layersCollapsed: true }), [
+      ["panels", "hidden"],
+    ]);
+  });
+
+  it("lands in the viewer URL before a fragment, without overriding the configured URL", () => {
+    const html = buildProjectHtml({
+      project: PROJECT,
+      title: "My Map",
+      appUrl: "https://example.com/app?theme=light#x",
+      viewerParams: viewerChromeParams("?layout=embed", {
+        themeMode: "dark",
+        layersCollapsed: true,
+      }),
+    });
+    assert.match(
+      html,
+      /data-src="https:\/\/example\.com\/app\?theme=light&amp;embed=1&amp;welcome=0&amp;layout=embed&amp;panels=collapsed#x"/,
+    );
   });
 });
 

@@ -1,10 +1,19 @@
-import { encodePolyline, type GeoLibreLayer } from "@geolibre/core";
+import {
+  encodePolyline,
+  materializeLayerGeoJson,
+  resolveLayerGeoArrow,
+  type GeoLibreLayer,
+} from "@geolibre/core";
 import { geojsonToCsv } from "./vector-csv";
 export { formatAttributeValue } from "./vector-csv";
-import type { FeatureCollection } from "geojson";
+import type { FeatureCollection, Geometry } from "geojson";
 import type { GeoJSONSource, Map as MapLibreMap } from "maplibre-gl";
 import { saveBinaryFileWithFallback, saveTextFileWithFallback } from "./tauri-io";
-import { type BinaryVectorExportFormat, exportBinaryVectorLayer } from "./vector-exporter";
+import {
+  type BinaryVectorExportFormat,
+  type BinaryVectorExportOptions,
+  exportBinaryVectorLayer,
+} from "./vector-exporter";
 
 export { KmlCoordinateError, kmlExportErrorMessage } from "./vector-export-errors";
 
@@ -124,7 +133,7 @@ function shapefileFamily(type: string): ShapefileFamily | null {
  * name, and when the layer mixes geometry types (extra families are dropped to
  * Null shapes). Empty when the layer is fully Shapefile-safe.
  */
-export function shapefileFieldWarnings(geojson: FeatureCollection): string[] {
+export function shapefileFieldWarnings(geojson: FeatureCollection<Geometry | null>): string[] {
   const names = new Set<string>();
   for (const feature of geojson.features) {
     for (const key of Object.keys(feature.properties ?? {})) {
@@ -231,6 +240,10 @@ export function layerSupportsPolylineExport(layer: GeoLibreLayer): boolean {
 
   const features = layer.geojson?.features;
   if (!features || features.length === 0) {
+    const batch = resolveLayerGeoArrow(layer);
+    if (batch) {
+      return batch.geometryType === "LineString" || batch.geometryType === "MultiLineString";
+    }
     return rawType === "line" || rawType === "linestring" || rawType === "multilinestring";
   }
 
@@ -293,8 +306,9 @@ async function exportBinaryLayer(
   geojson: FeatureCollection,
   baseName: string,
   documentName: string,
+  options: BinaryVectorExportOptions = {},
 ): Promise<string | null> {
-  const result = await exportBinaryVectorLayer(geojson, format, baseName, documentName);
+  const result = await exportBinaryVectorLayer(geojson, format, baseName, documentName, options);
   const label = exportFormatLabel(format);
   const extension = exportFileExtension(format);
   return saveBinaryFileWithFallback(result.data, {
@@ -323,11 +337,12 @@ export async function exportVectorLayer(
   baseName: string,
   documentName = baseName,
   precision = 5,
+  options: BinaryVectorExportOptions = {},
 ): Promise<string | null> {
   if (format === "geojson" || format === "csv" || format === "kml" || format === "polyline") {
     return exportTextLayer(format, geojson, baseName, documentName, precision);
   }
-  return exportBinaryLayer(format, geojson, baseName, documentName);
+  return exportBinaryLayer(format, geojson, baseName, documentName, options);
 }
 
 /**
@@ -360,7 +375,8 @@ export async function resolveLayerGeojson(
   layer: GeoLibreLayer,
   map: MapLibreMap | undefined,
 ): Promise<FeatureCollection | null> {
-  if (layer.geojson) return layer.geojson;
+  const local = materializeLayerGeoJson(layer);
+  if (local) return local;
 
   const sourceId = geojsonVectorSourceId(layer);
   if (!sourceId || !map) return null;

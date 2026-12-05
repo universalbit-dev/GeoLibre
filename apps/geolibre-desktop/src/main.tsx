@@ -2,6 +2,8 @@ import "./lib/symbol-dispose-polyfill";
 import "./lib/crypto-random-uuid-polyfill";
 // Must precede any Map construction (see the module docs).
 import "./lib/maplibre-worker";
+import { installEarthdataFetchAuth } from "./lib/earthdata-fetch-auth";
+import { installGeocodingTokenProvider } from "./lib/geocoding-auth";
 import React from "react";
 import ReactDOM from "react-dom/client";
 /* App typeface — see the --font-sans/--font-mono note in index.css.
@@ -15,37 +17,26 @@ import "@fontsource-variable/ibm-plex-sans/wght.css";
 import "@fontsource/ibm-plex-mono/400.css";
 import "@fontsource/ibm-plex-mono/700.css";
 import "@geolibre/plugins/maplibre-vantor/style.css";
-import "@geoman-io/maplibre-geoman-free/dist/maplibre-geoman.css";
 import "@maplibre/maplibre-gl-directions/dist/style.css";
 import "maplibre-gl-3d-tiles/style.css";
 import "maplibre-gl-basemap-control/style.css";
 import "maplibre-gl-components/style.css";
 import "maplibre-gl-duckdb/style.css";
 import "maplibre-gl-enviroatlas/style.css";
-import "maplibre-gl-esri-wayback/style.css";
 import "maplibre-gl-earth-engine/style.css";
 import "maplibre-gl-fema-wms/style.css";
-import "maplibre-gl-geo-editor/style.css";
-import "maplibre-gl-geoagent/style.css";
 import "maplibre-gl-nasa-earthdata/style.css";
 import "maplibre-gl-national-map/style.css";
-import "maplibre-gl-overture-maps/style.css";
 import "maplibre-gl-planetary-computer/style.css";
 import "maplibre-gl-raster/style.css";
-import "maplibre-gl-streetview/style.css";
 import "maplibre-gl-swipe/style.css";
 import "maplibre-gl-time-slider/style.css";
 import "maplibre-gl-usgs-lidar/style.css";
 import "maplibre-gl-vector/style.css";
-import "mapillary-js/dist/mapillary.css";
 import "./index.css";
 import "./lib/basemap-style";
 import "./lib/geoagent-style";
 import "./lib/lidar-style";
-// Register the MapLibre RTL text plugin so Arabic/Hebrew/Persian basemap labels
-// are shaped correctly instead of rendering reversed. Must run before any map is
-// created. See https://github.com/hyperknot/openfreemap/issues/118.
-import "./lib/rtl-text";
 import "./lib/swipe-style";
 import { registerSW } from "virtual:pwa-register";
 import { TooltipProvider } from "@geolibre/ui";
@@ -66,9 +57,12 @@ import "./lib/auth-return-url-boot";
 import i18n, { AVAILABLE_LANGUAGES, i18nReady, setActiveLanguage } from "./i18n";
 import { startAnalytics } from "./lib/analytics";
 import { installDiagnosticsCapture } from "./lib/diagnostics";
+import { notify } from "./lib/notify";
 import { isDesktopRuntime, isWindows } from "./lib/is-mobile";
 import { isTauri } from "./lib/is-tauri";
+import { restoreNativeDocumentCopies } from "./lib/native-document-copies";
 import { installStaleChunkReload } from "./lib/stale-chunk-reload";
+import { isNewBuildDeployed, offerAppUpdate, watchForAppUpdates } from "./lib/app-update";
 import { resolveAuthGate, type AuthGateConfig } from "./lib/auth-gate";
 import { getInitialThemeMode } from "./hooks/useThemeMode";
 import { KeychainWaitScreen } from "./components/common/KeychainWaitScreen";
@@ -78,22 +72,73 @@ import {
   fetchDesktopSettings,
   sharedSettingsLanguage,
 } from "./lib/desktop-settings-url";
-import { parseDeploymentCapabilities, useAppStore } from "@geolibre/core";
-import { readConfiguredAppName } from "./lib/app-name";
-import { readDeploymentEnvValue } from "./lib/deployment-env";
+import {
+  applyConfiguredDocumentTitle,
+  applyDeploymentCapabilities,
+  captureInitialDocumentTitle,
+} from "./lib/group-deployment-policy";
+import { loadDeploymentPolicy } from "./lib/deployment-policy";
+import { installRegionalBasemapPolicy } from "./lib/regional-basemap-policy";
 import { initializeNativeProjectOpen } from "./lib/native-project-open";
 
 import { initializeNativeCoordinateOpen } from "./lib/native-coordinate-open";
 import { initializeNativeShareAuth } from "./lib/native-share-auth";
 import { configureShareOAuthReadiness, markColdShareCallback } from "./lib/share-oauth";
 
+// Adds the Earthdata Login token to Earthdata relay requests (NASA COG
+// layers). Before Diagnostics wraps `fetch`, so its restore keeps this wrapper.
+installEarthdataFetchAuth();
+installGeocodingTokenProvider();
+
 installDiagnosticsCapture();
+
+// A deployment-configured app name also titles the browser tab; index.html's
+// static <title> stays the fallback when none is set. Best effort: a title
+// failure must not stop the app from rendering. Applied once up front from the
+// env so the tab is right while deployment.json is in flight, and again once
+// the policy (which can set branding.appName) has been applied.
+captureInitialDocumentTitle();
+applyConfiguredDocumentTitle();
+
+// deployment.json (issue #2783): the deployment's policy, fetched before the
+// app renders so nothing paints with settings it then retracts. Absent
+// (404/HTML fallback/error/timeout) means today's env-driven behavior. The
+// fetch goes through the diagnostics wrapper installed above, whose optional
+// marker keeps a 404 at info level.
+const deploymentPolicyReady = loadDeploymentPolicy().then((policy) => {
+  applyConfiguredDocumentTitle();
+  // Regional basemaps (served from mainland China) a loaded project names are
+  // confirmed by the user first, or refused when the deployment disabled them.
+  // Installed before the first render, so no startup project load slips past.
+  installRegionalBasemapPolicy();
+  // Capability application below is deliberately NOT guarded: if it throws, the
+  // app must fail to start rather than render with the default full grant.
+  applyDeploymentCapabilities(policy);
+});
 
 const nativeShareAuthReady = isDesktopRuntime()
   ? initializeNativeShareAuth(markColdShareCallback)
   : Promise.resolve();
 const nativeCoordinateOpenReady = initializeNativeCoordinateOpen();
 const nativeProjectOpenReady = initializeNativeProjectOpen();
+const nativeDocumentCopiesReady = isTauri()
+  ? restoreNativeDocumentCopies(i18nReady)
+  : Promise.resolve();
+const nativeOfflinePackagesReady = isTauri()
+  ? import("./lib/native-offline-packages")
+      .then(({ initializeNativeOfflinePackages }) => initializeNativeOfflinePackages())
+      .then(async (unavailable) => {
+        if (unavailable > 0) {
+          await i18nReady;
+          notify.error(i18n.t("basemapExtract.unavailablePackages", { count: unavailable }));
+        }
+      })
+      .catch(async (error: unknown) => {
+        console.error("[GeoLibre] Failed to restore native offline packages", error);
+        await i18nReady;
+        notify.error(i18n.t("basemapExtract.errorNativePackages"));
+      })
+  : Promise.resolve();
 let nativeShareFetchReady: Promise<void> = Promise.resolve();
 let nativeArcGISFetchReady: Promise<void> = Promise.resolve();
 let nativeSidecarFetchReady: Promise<void> = Promise.resolve();
@@ -152,7 +197,9 @@ if (isTauri()) {
 }
 if (isDesktopRuntime()) {
   configureShareOAuthReadiness(
-    Promise.all([nativeShareAuthReady, nativeShareFetchReady]).then(() => undefined),
+    Promise.all([nativeShareAuthReady, nativeShareFetchReady, deploymentPolicyReady]).then(
+      () => undefined,
+    ),
   );
 } else {
   void nativeShareFetchReady.catch(() => {
@@ -162,24 +209,6 @@ if (isDesktopRuntime()) {
 // Recover from chunks orphaned by a web redeploy (stale lazy import → 404). A
 // no-op in the desktop build, whose chunks are bundled locally.
 installStaleChunkReload();
-
-// A deployment-configured app name also titles the browser tab; index.html's
-// static <title> stays the fallback when none is set.
-const configuredAppName = readConfiguredAppName();
-if (configuredAppName) document.title = configuredAppName;
-
-// What this deployment is allowed to do (issue #1673). Read once, before the
-// app renders, so no surface ever paints with the full grant and then retracts
-// it. Comes from the deployment/build env only — never from a URL parameter or
-// a project file — because a capability a visitor can hand themselves is not a
-// restriction. An absent value keeps the default full grant, so existing
-// deployments are unchanged.
-const configuredCapabilities = readDeploymentEnvValue("VITE_GEOLIBRE_CAPABILITIES");
-if (configuredCapabilities) {
-  useAppStore
-    .getState()
-    .setDeploymentCapabilities(parseDeploymentCapabilities(configuredCapabilities));
-}
 
 // "Web app" here means the *build*, never anything the visitor controls: the
 // desktop shell and the Jupyter embed wheel are compiled without the gate, but a
@@ -247,18 +276,55 @@ function loadAuthGate(
 //
 // `onNeedReload` takes over that reload flow: the new worker still activates and
 // claims the page (skipWaiting + clientsClaim), so its fresh precache serves
-// every subsequent request, but we do NOT force a reload. Page recovery is
-// delegated to installStaleChunkReload above, which reloads on-demand when a
-// stale lazy chunk 404s (cooldown-guarded; if sessionStorage is blocked it
-// skips the reload and lets the preload error surface instead). That keeps
-// the user's session/map state intact and removes the self-refresh loop.
+// every subsequent request, but we do NOT force a reload. Instead the user is
+// offered one (offerAppUpdate) whenever a worker takes control and the deployed
+// index.html loads a different build than this page. That is driven by the
+// browser's own `controllerchange`, not `onNeedReload`, because workbox only
+// reports the first update a page sees: a tab left open across two deploys
+// would miss the second. The build check also screens out the first install
+// (same build) and the spurious `/demo/` activations described above.
+// installStaleChunkReload above remains the on-demand recovery path when a
+// stale lazy chunk 404s before the user acts (cooldown-guarded; if
+// sessionStorage is blocked it skips the reload and lets the preload error
+// surface instead). That keeps the user's session/map state intact and removes
+// the self-refresh loop.
+const runningEntryUrl =
+  document.querySelector<HTMLScriptElement>('script[type="module"][src]')?.src ?? null;
+async function offerReloadIfNewBuild(): Promise<void> {
+  const isNew = await isNewBuildDeployed({
+    currentEntryUrl: runningEntryUrl,
+    fetchText: async (url) => {
+      const response = await fetch(url, { cache: "no-cache" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return response.text();
+    },
+  });
+  if (!isNew) return;
+  await i18nReady;
+  offerAppUpdate({
+    showInfo: notify.info,
+    message: i18n.t("notifications.appUpdateAvailable"),
+    reloadLabel: i18n.t("notifications.appUpdateReload"),
+    reload: () => window.location.reload(),
+  });
+}
 registerSW({
   immediate: true,
   onNeedReload() {
-    // Intentionally a no-op: the updated SW is already in control, so let the
-    // refreshed shell load on the user's next page load rather than yanking the
-    // page out from under them. See installStaleChunkReload for the on-demand
-    // recovery path when a now-deleted lazy chunk is actually requested.
+    // Intentionally a no-op that suppresses workbox's forced reload; the
+    // controllerchange listener below offers the reload instead.
+  },
+  onRegisteredSW(_swUrl, registration) {
+    if (!registration) return;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      void offerReloadIfNewBuild();
+    });
+    // Watches for the page's lifetime, so the returned stop function is unused.
+    watchForAppUpdates(registration, {
+      document,
+      setInterval: (handler, ms) => window.setInterval(handler, ms),
+      clearInterval: (handle) => window.clearInterval(handle),
+    });
   },
   onRegisterError(error) {
     // Registration can fail in production (non-secure origin, scope conflict).
@@ -279,6 +345,13 @@ const sharedSettingsReady = sharedSettingsUrl
         // with the visitor's local settings, but make a bad URL visible in the
         // diagnostics capture and developer console.
         console.error("[GeoLibre] Failed to load shared desktop settings", error);
+        // The link promised a configured app; say why it looks like the
+        // visitor's own instead. Worded once translations are up.
+        void i18nReady.then(() =>
+          notify.warning(i18n.t("notifications.sharedSettingsFailed"), {
+            dedupeKey: "shared-settings",
+          }),
+        );
         return null;
       })
   : Promise.resolve(null);
@@ -310,6 +383,9 @@ const startupLanguageReady = Promise.all([i18nReady, sharedSettingsReady]).then(
       // Shared language is optional presentation configuration. If its lazy
       // catalog cannot load, retain the language i18next already initialized.
       console.error("[GeoLibre] Failed to apply shared settings language", error);
+      notify.warning(i18n.t("notifications.sharedLanguageFailed"), {
+        dedupeKey: "shared-settings-language",
+      });
     }
   },
 );
@@ -340,7 +416,19 @@ if (isDesktopRuntime()) {
 // after App resolves — a free win, and it matters over the network in the web
 // build where these are separate fetches.
 void Promise.all([
-  import("./App"),
+  // Start App's chunk downloading and evaluating while deployment.json is in
+  // flight, then apply the policy-dependent module setup once both are done.
+  // Nothing in App's module graph reads deployment settings at import time
+  // (the GeoLens default URL and the Overpass endpoint are seeded below), so the
+  // chunk can evaluate before the policy is applied; nothing renders until the
+  // policy has been.
+  Promise.all([import("./App"), import("./hooks/usePlugins"), deploymentPolicyReady]).then(
+    ([app, plugins]) => {
+      plugins.initGeoLensDefaultUrl();
+      plugins.initOverpassEndpoint();
+      return app;
+    },
+  ),
   import("./components/common/error-boundaries"),
   loadAuthGate(authGate),
   // Sidecar-dependent panels can issue a request as soon as App mounts. On
@@ -353,6 +441,8 @@ void Promise.all([
   // Capture a file-association or command-line project path before App decides
   // whether to restore a configured startup project or the default workspace.
   nativeProjectOpenReady,
+  nativeOfflinePackagesReady,
+  nativeDocumentCopiesReady,
   nativeCoordinateOpenReady,
   // Gate the first render on i18next being initialized with the active locale's
   // (lazily loaded) catalog, so the UI never paints raw translation keys.

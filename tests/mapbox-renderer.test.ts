@@ -11,7 +11,10 @@ import {
   serializeProject,
   useAppStore,
 } from "@geolibre/core";
-import { compileMapboxLayer, styleUsesUnsupportedSource } from "../packages/map/src/mapbox-layers";
+import {
+  compileMapboxLayer,
+  styleUsesUnsupportedSource,
+} from "../packages/map/src/gl-style-compiler";
 import { proxyWmsTiles } from "../packages/map/src/wms-proxy";
 import { resolveTextFontFromStyleLayers } from "../packages/map/src/text-font";
 import { MAPBOX_CAPABILITIES, redactMapboxError } from "../packages/map/src/mapbox-engine";
@@ -22,6 +25,7 @@ import { isPluginEngineSupported } from "../packages/plugins/src/types";
 import { maplibreLayerControlPlugin } from "../packages/plugins/src/plugins/layer-control";
 import { maplibreDeckGlVizPlugin } from "../packages/plugins/src/plugins/maplibre-deckgl-viz";
 import { geojsonLayer } from "./helpers/layer-fixtures";
+import { NULL_GEOMETRY } from "./helpers/null-geometry";
 
 describe("Mapbox project and plugin boundaries", () => {
   it("round trips the primary renderer independently of the grid", () => {
@@ -38,7 +42,12 @@ describe("Mapbox project and plugin boundaries", () => {
     const project = createEmptyProject();
     project.mapLayout = { rows: 1, cols: 2, syncView: true };
     project.secondaryMapViews = [
-      { id: "mapbox-pane", view: project.mapView, viewKind: "mapbox", layerVisibility: {} },
+      {
+        id: "mapbox-pane",
+        view: project.mapView,
+        viewKind: "mapbox",
+        layerVisibility: {},
+      },
     ];
     assert.equal(parseProject(serializeProject(project)).secondaryMapViews?.[0].viewKind, "mapbox");
   });
@@ -59,7 +68,7 @@ describe("Mapbox project and plugin boundaries", () => {
     // renderer swap; the overlay plugin must survive MapLibre ↔ Mapbox.
     assert.equal(isPluginEngineSupported(maplibreDeckGlVizPlugin, "mapbox"), true);
     assert.equal(isPluginEngineSupported(maplibreDeckGlVizPlugin, "maplibre"), true);
-    assert.equal(isPluginEngineSupported(maplibreDeckGlVizPlugin, "cesium"), false);
+    assert.equal(isPluginEngineSupported(maplibreDeckGlVizPlugin, "cesium"), true);
   });
   it("keeps the Layer Control plugin active on Mapbox", () => {
     // The plugin manager deactivates plugins that do not declare the new
@@ -68,7 +77,7 @@ describe("Mapbox project and plugin boundaries", () => {
     // control and the Plugins menu entry.
     assert.equal(isPluginEngineSupported(maplibreLayerControlPlugin, "mapbox"), true);
     assert.equal(isPluginEngineSupported(maplibreLayerControlPlugin, "maplibre"), true);
-    assert.equal(isPluginEngineSupported(maplibreLayerControlPlugin, "cesium"), false);
+    assert.equal(isPluginEngineSupported(maplibreLayerControlPlugin, "cesium"), true);
   });
   it("redacts credentials from engine errors", () => {
     const result = redactMapboxError(
@@ -116,7 +125,11 @@ describe("Mapbox native layer compilation", () => {
         id,
         geojson: {
           type: "FeatureCollection",
-          features: geometries.map((geometry) => ({ type: "Feature", properties: {}, geometry })),
+          features: geometries.map((geometry) => ({
+            type: "Feature",
+            properties: {},
+            geometry,
+          })),
         },
       });
     const polygon: Geometry = {
@@ -166,7 +179,13 @@ describe("Mapbox native layer compilation", () => {
       id: "table",
       geojson: {
         type: "FeatureCollection",
-        features: [{ type: "Feature", properties: { name: "a" }, geometry: null }],
+        features: [
+          {
+            type: "Feature",
+            properties: { name: "a" },
+            geometry: NULL_GEOMETRY,
+          },
+        ],
       },
     });
     assert.deepEqual(types(table), []);
@@ -188,9 +207,21 @@ describe("Mapbox native layer compilation", () => {
     assert.deepEqual(
       resolveTextFontFromStyleLayers(
         [
-          { type: "symbol", layout: { "icon-image": "x", "text-font": ["Icon Font"] } },
-          { type: "symbol", layout: { "text-field": "{n}", "text-font": ["get", "font"] } },
-          { type: "symbol", layout: { "text-field": "{n}", "text-font": ["literal", ["A", "B"]] } },
+          {
+            type: "symbol",
+            layout: { "icon-image": "x", "text-font": ["Icon Font"] },
+          },
+          {
+            type: "symbol",
+            layout: { "text-field": "{n}", "text-font": ["get", "font"] },
+          },
+          {
+            type: "symbol",
+            layout: {
+              "text-field": "{n}",
+              "text-font": ["literal", ["A", "B"]],
+            },
+          },
         ],
         ["Fallback"],
       ),
@@ -202,7 +233,12 @@ describe("Mapbox native layer compilation", () => {
     const layer = geojsonLayer({ id: "labels" });
     layer.style = {
       ...layer.style,
-      labels: { ...layer.style.labels, enabled: true, field: "name", expression: "{not json" },
+      labels: {
+        ...layer.style.labels,
+        enabled: true,
+        field: "name",
+        expression: "{not json",
+      },
     };
     const plan = compileMapboxLayer(layer);
     const labels = plan.layers.find((s) => s.type === "symbol");
@@ -248,7 +284,10 @@ describe("Mapbox native layer compilation", () => {
   });
   it("uses Mapbox's native GeoJSON path even for plugin-owned in-memory vector data", () => {
     const layer = geojsonLayer({ id: "external" });
-    layer.metadata = { sourceKind: "maplibre-gl-vector", nativeLayerIds: ["old-native-id"] };
+    layer.metadata = {
+      sourceKind: "maplibre-gl-vector",
+      nativeLayerIds: ["old-native-id"],
+    };
     assert.equal(compileMapboxLayer(layer).source.type, "geojson");
   });
   it("preserves HTTP raster bounds, zoom limits, attribution and TMS scheme", () => {
@@ -266,7 +305,10 @@ describe("Mapbox native layer compilation", () => {
         attribution: "Test tiles",
       },
     };
-    assert.deepEqual(compileMapboxLayer(layer).source, { ...layer.source, type: "raster" });
+    assert.deepEqual(compileMapboxLayer(layer).source, {
+      ...layer.source,
+      type: "raster",
+    });
   });
   it("rejects custom protocols rather than silently displaying an empty layer", () => {
     const layer = {
@@ -282,7 +324,10 @@ describe("Mapbox native layer compilation", () => {
       ...geojsonLayer({ id: "vector" }),
       geojson: undefined,
       type: "vector-tiles" as const,
-      source: { url: "mapbox://mapbox.mapbox-streets-v8", sourceLayers: ["water", "road"] },
+      source: {
+        url: "mapbox://mapbox.mapbox-streets-v8",
+        sourceLayers: ["water", "road"],
+      },
     };
     const plan = compileMapboxLayer(layer);
     assert.equal(plan.layers.length, 6);
@@ -330,7 +375,10 @@ describe("Mapbox-specific basemap preference", () => {
     project.primaryRenderer = "mapbox";
     project.preferences = {
       ...project.preferences,
-      map: { ...project.preferences.map, mapboxStyleUrl: "mapbox://styles/mapbox/standard" },
+      map: {
+        ...project.preferences.map,
+        mapboxStyleUrl: "mapbox://styles/mapbox/standard",
+      },
     };
     const reopened = parseProject(serializeProject(project));
     assert.equal(reopened.basemapStyleUrl, shared);

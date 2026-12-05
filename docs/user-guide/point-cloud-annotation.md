@@ -12,8 +12,13 @@ plan tracked in
 1. Load a point cloud with **Add Data → LiDAR Layer** (LAS, LAZ, COPC, or
    EPT).
 2. Zoom to the area you want to label. A COPC or EPT cloud streams by level
-   of detail, so the session holds the points loaded at the current view:
-   zoom in further to label at full density.
+   of detail, so the session holds the points loaded at the current view.
+   For a streamed COPC, **Full detail in view** loads every point inside the
+   view at the file's full resolution (up to 4 million points) and keeps it
+   loaded however you zoom, so labels go on every point; **Release full
+   detail** lets the area stream normally again. It works before or during a
+   session; during one, the area must fit in the space streaming left free.
+   A large area can take a minute or two to download.
 3. Open **Plugins → Point Cloud Annotation**, pick the cloud, and choose
    **Start annotating**.
 
@@ -52,7 +57,8 @@ panel suggests the first free code from 64), a name and a colour, then press
 **Add**. A custom class can be assigned, locked and boxed like a standard
 one; the LiDAR panel's legend and tooltips show its name and colour. Custom
 classes are saved with the project, and the exports write their codes (the
-LAS classification byte holds 0-255).
+LAS classification byte holds 0-255). A notebook or agent can define them ahead of time
+with `Map.set_point_cloud_classes` or the `set_point_cloud_classes` MCP tool.
 
 ## Instances
 
@@ -65,11 +71,29 @@ class and point count; **Select** selects its points again and **Dissolve**
 removes the instance while its points keep their class. Instance ids are saved
 with the project like classes, and exported with the points (see below).
 
+## Polygons to points
+
+**Polygons to points** lifts a polygon layer straight up through the cloud:
+masks from **Plugins → SamGeo** segmenting imagery, building footprints, or any
+other polygons in the project. Pick the layer, then:
+
+- **Select inside** selects the points whose position falls inside any polygon
+  (holes excluded), combined with the current selection like a drawn shape.
+- **Instance per polygon** gives the points inside each polygon the class to
+  assign and their own [instance](#instances), as one undoable edit. A point in
+  overlapping polygons belongs to the first one.
+
+A footprint takes every point above and below it, ground included, so narrow
+it with the **Min Z** / **Max Z** and **Only points in class** filters first
+(for example, only unclassified points above the ground). Locked, hidden and
+elevation-filtered points are skipped, as in a drawn selection.
+
 ## Pre-labelling with Whitebox
 
 **Pre-label (Whitebox)** runs a Whitebox LiDAR classifier on the session's
-points in the browser (the same WebAssembly build as **Processing → Whitebox**)
-and applies its classes as one undoable edit:
+points in the browser (the same WebAssembly build as the **Processing →
+Whitebox Toolbox**) when you press **Run pre-label**, and applies its classes
+as one undoable edit:
 
 - **Ground (improved ground point filter)** separates ground (2) from
   everything else (1).
@@ -82,6 +106,12 @@ changed. The tool runs in tiles of about 750,000 points with a 20 m overlap,
 since the WebAssembly build runs out of memory on a few million points at once;
 a 4.6 million point session takes a couple of minutes. The result is a starting
 point: review it, then correct it with the selection tools.
+
+Notebooks and agents can pre-label without the app: `Map.prelabel_point_cloud`
+in the [Python package](../python.md) and the `prelabel_point_cloud`
+[MCP tool](../mcp.md) run the same classifiers on a local copy of the layer's
+file (with the `geolibre[pointcloud]` extra) and save the result as the layer's
+labels, which the annotator shows when the project opens.
 
 ## 3D boxes (cuboids)
 
@@ -108,12 +138,36 @@ arrow keys move it 10 cm north/south/east/west (1 m with **Shift**), **Q** and
 **E** rotate it by 1° (5° with **Shift**), and **+** / **-** raise or lower its
 top by 10 cm.
 
-Boxes on a cloud loaded from a URL are saved with the project. Export them as
-**Boxes as GeoJSON** (one footprint polygon per box, with its class, `z_min`,
-`z_max`, size and heading) or **Boxes as Segments.ai JSON** (a
+Each box also has a review **status** (New, Reviewed or Flagged) and free-form
+**Attributes**: name/value pairs such as `make: Ford` or `occluded: yes`, up to
+32 per box. Expand **Attributes**, type a name and value and press **Add**;
+edit a value in place, or **Remove** it.
+
+Boxes on a cloud loaded from a URL are saved with the project, with their
+status and attributes. Export them as **Boxes as GeoJSON** (one footprint
+polygon per box, with its class, `z_min`, `z_max`, size, heading, `status` and
+attributes as properties) or **Boxes as Segments.ai JSON** (a
 [`pointcloud-cuboid`](https://docs.segments.ai/reference/label-types) label in
 the same CRS and units as the LAS export, with the heading measured from grid
-east).
+east, and the status and attributes in each annotation's `attributes`).
+
+## 3D vectors
+
+Trace linear and point features in 3D: kerbs, lane markings and power lines as
+**Polyline**s (**V**), roof outlines and footprints as **3D polygon**s, and
+poles or tree tops as **Keypoint**s (**K**). Click points on the cloud; each
+vertex snaps to the nearest drawn point within 12 pixels and takes its
+elevation, so the vector follows the surface. Double-click or press **Enter**
+to finish a polyline or polygon, **Backspace** removes the last vertex and
+**Esc** cancels. The map's zoom and rotation are held while a vector is being
+drawn. Vectors take the class chosen under **Assign class**; change it, or
+delete a vector, in the **3D vectors** list.
+
+Vectors on a cloud loaded from a URL are saved with the project. Export them
+as **Vectors as GeoJSON** (3D `Point`, `LineString` and `Polygon` features in
+WGS 84 with the class and 3D length) or **Vectors as Segments.ai JSON** (a
+`pointcloud-vector` label with `polyline`, `polygon` and `point` annotations in
+the same CRS and units as the LAS export).
 
 ## Saving labels with the project
 
@@ -144,6 +198,16 @@ them.
   label. Its `point_annotations` line up point for point with the LAS file,
   with one annotation per instance and one per class for points in no
   instance, each with `category_id` set to the class code.
+
+The exports above cover the points loaded in the session. **Full file with
+labels** writes a whole local copy of the point cloud with every saved label
+(and instance id) applied instead: enter the path of the local copy (the same
+LAS, LAZ or COPC file the layer streams) and an output `.las` or `.laz` path,
+then **Write file**. It runs in the GeoLibre server, which reads the file chunk
+by chunk, so files larger than memory work; a COPC is written as plain LAS/LAZ.
+The section shows when the server is running and the cloud was loaded from a
+URL (only those have saved labels). In the web build the paths must be inside
+the server's allowed folders.
 
 **Finish session** resumes streaming.
 

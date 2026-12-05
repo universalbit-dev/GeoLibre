@@ -1,4 +1,9 @@
-import { type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent } from "react";
+import {
+  type PointerEvent as ReactPointerEvent,
+  type MouseEvent as ReactMouseEvent,
+  useMemo,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import {
   IDENTIFY_ALL_LAYERS_ID,
@@ -7,6 +12,7 @@ import {
   hasActiveLayerFilter,
   isCesiumOnlyLayer,
   isDuckDBQueryLayer,
+  layerSavedViewRef,
   pluginOwnsPaint,
   rendererAppliesOpacity,
   resolveLayerCapabilities,
@@ -15,12 +21,15 @@ import {
 } from "@geolibre/core";
 import type { GeoLibreLayer, LayerGroup } from "@geolibre/core";
 import {
+  isArcGISImageServiceLayer,
   isArcgisSupportedLayer,
   isCesiumSupportedLayerType,
   isMapboxSupportedLayer,
   isPlaceholderLayer,
   placeholderMessage,
 } from "@geolibre/map";
+import { arcGISLayerHasPendingEdits, isArcGISWritableLayer } from "@geolibre/plugins/arcgis-layer";
+import { isNativeZarrRenderer } from "@geolibre/plugins/component-helpers";
 import { Button, DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@geolibre/ui";
 import {
   ChevronDown,
@@ -35,11 +44,14 @@ import {
   MousePointerClick,
   Palette,
   PencilRuler,
+  ShieldCheck,
   Trash2,
   ZoomIn,
 } from "lucide-react";
 import { layerFilteredHintKey } from "../../../lib/layer-filter-hint";
+import { activateLayerPreservingSelection } from "../../../lib/selection-actions";
 import { getLayerRefreshConfig } from "../../../lib/layer-refresh";
+import { notify } from "../../../lib/notify";
 import { LayerSwatchIcon } from "../LayerSwatchIcon";
 import {
   hasNativeIdentifyLayers,
@@ -47,8 +59,11 @@ import {
   relativeSyncTime,
   type LayerRefreshStatus,
 } from "./layer-panel-utils";
+import { useTouchUi } from "../../../hooks/useTouchUi";
 import { LayerActionsMenuItems, type LayerActionsMenuShared } from "./LayerActionsMenu";
+import { LayerActionsTouchSheet } from "./LayerActionsTouchSheet";
 import { LayerOpacitySlider } from "./LayerOpacitySlider";
+import { useCompactLayerList } from "./useCompactLayerList";
 
 interface LayerRowProps {
   layer: GeoLibreLayer;
@@ -67,12 +82,11 @@ interface LayerRowProps {
   dropTarget: boolean;
   /** Panel index of the dragged row, or -1 when nothing is dragged. */
   draggedDisplayIndex: number;
-  onDragStart: (event: ReactDragEvent<HTMLElement>, layerId: string) => void;
-  onDragOver: (event: ReactDragEvent<HTMLDivElement>, layerId: string) => void;
-  onDrop: (event: ReactDragEvent<HTMLDivElement>, layerId: string, displayIndex: number) => void;
-  onDragEnd: () => void;
+  onPointerDown: (event: ReactPointerEvent<HTMLElement>, layerId: string) => void;
+  onPointerMove: (event: ReactPointerEvent<HTMLElement>) => void;
+  onPointerUp: (event: ReactPointerEvent<HTMLElement>) => void;
+  onPointerCancel: () => void;
   onSelect: (event: ReactMouseEvent<HTMLDivElement>, layerId: string) => void;
-  selectOnlyLayer: (layerId: string) => void;
   /** Whether this row's name is open for inline rename. */
   editing: boolean;
   editingName: string;
@@ -88,6 +102,8 @@ interface LayerRowProps {
   cesiumPrimary: boolean;
   mapboxPrimary: boolean;
   arcgisPrimary: boolean;
+  /** Whether the ArcGIS engine is currently running in a 3D SceneView. */
+  arcgisScene: boolean;
   /** Whether the ArcGIS engine can host deck.gl overlays. */
   deckOverlay: boolean;
   canEditLayer: (layerId: string) => boolean;
@@ -108,12 +124,11 @@ export function LayerRow({
   dragged,
   dropTarget,
   draggedDisplayIndex,
-  onDragStart,
-  onDragOver,
-  onDrop,
-  onDragEnd,
+  onPointerDown,
+  onPointerMove,
+  onPointerUp,
+  onPointerCancel,
   onSelect,
-  selectOnlyLayer,
   editing,
   editingName,
   setEditingName,
@@ -127,6 +142,7 @@ export function LayerRow({
   cesiumPrimary,
   mapboxPrimary,
   arcgisPrimary,
+  arcgisScene,
   deckOverlay,
   canEditLayer,
   onOpenMetadata,
@@ -134,11 +150,12 @@ export function LayerRow({
   menu,
 }: LayerRowProps) {
   const { i18n, t } = useTranslation();
+  const { touchUi } = useTouchUi();
+  const [touchActionsOpen, setTouchActionsOpen] = useState(false);
   const setLayerVisibility = useAppStore((s) => s.setLayerVisibility);
   const setLayerOpacity = useAppStore((s) => s.setLayerOpacity);
   const primaryRenderer = useAppStore((s) => s.primaryRenderer);
   const reorderLayer = useAppStore((s) => s.reorderLayer);
-  const selectLayer = useAppStore((s) => s.selectLayer);
   const setIdentifyLayer = useAppStore((s) => s.setIdentifyLayer);
   const { collaboration, mapControllerRef, beginRename, onOpenStylePanel } = menu;
   // When an ancestor group is hidden, a layer whose own visibility
@@ -163,6 +180,7 @@ export function LayerRow({
   // `create`/`update`/`delete` the feature writes, `export` the
   // paths that copy the layer's data out.
   const layerCaps = resolveLayerCapabilities(layer);
+  const savedViewRef = layerSavedViewRef(layer);
   const canIdentify =
     layerCaps.query &&
     (layer.type === "geojson" ||
@@ -178,6 +196,14 @@ export function LayerRow({
       // COG layers identify pixel values via the raster control's pixel
       // inspector (see useRasterIdentify), not the vector feature query.
       layer.type === "cog" ||
+      // An ArcGIS ImageServer reports its pixel values through `/identify`.
+      isArcGISImageServiceLayer(layer) ||
+      // A Zarr cube reads its value through the renderer (useZarrIdentify);
+      // the ArcGIS and Cesium renderers draw it natively, with no query path.
+      // Its `metadata.identifiable` stays false on purpose: that flag gates the
+      // generic native-layer feature query (hasNativeIdentifyLayers), which
+      // has no features to return for a cube.
+      (layer.type === "zarr" && !isNativeZarrRenderer(primaryRenderer)) ||
       hasNativeIdentifyLayers(layer));
   const identifyActive = identifyLayerId === layer.id;
   // A gesture that takes over map clicks has to turn Identify off, or
@@ -192,7 +218,10 @@ export function LayerRow({
   // the icon's tooltip reflects that distinct action. Time Slider COG
   // and mosaic sources read the same way, at the current timeline
   // date, and mark themselves with `pixelIdentify`.
-  const isPixelIdentify = layer.type === "cog" || layer.metadata.pixelIdentify === true;
+  const isPixelIdentify =
+    layer.type === "cog" ||
+    layer.metadata.pixelIdentify === true ||
+    isArcGISImageServiceLayer(layer);
   // Shared by the button's title and aria-label so they can't diverge.
   const identifyLabel = canIdentify
     ? identifyActive
@@ -211,6 +240,24 @@ export function LayerRow({
       : t("layers.identifyCapabilityDisabled");
   const geometryEditActive = geometryEditLayerId === layer.id;
   const geometryEditElsewhere = geometryEditLayerId !== null && !geometryEditActive;
+  // Edits to an ArcGIS layer stay local until Save edits to ArcGIS service, so
+  // say so once a geometry session or table edit leaves some unsent. Keyed on
+  // the features and baseline, which every edit and save replaces.
+  const arcgisEditsUnsent = useMemo(
+    () =>
+      !geometryEditActive &&
+      layer.metadata.arcgisSaveUncertain !== true &&
+      isArcGISWritableLayer(layer) &&
+      arcGISLayerHasPendingEdits(layer.id),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- see above
+    [
+      geometryEditActive,
+      layer.geojson,
+      layer.metadata.arcgisEditBaseline,
+      layer.metadata.arcgisEditInfo,
+      layer.metadata.arcgisSaveUncertain,
+    ],
+  );
   const isLayerLocked =
     collaboration.isActive && (collaboration.lockedLayerIds ?? []).includes(layer.id);
   // Whether collaboration lets this session touch the layer at all —
@@ -219,6 +266,11 @@ export function LayerRow({
   // and attributes, so a read-only reference layer can still be
   // renamed or taken off the map.
   const layerEditable = canEditLayer(layer.id);
+  // Why a guest cannot touch this layer: the host locked it, or the session
+  // (or the host's override for this guest) is view-only.
+  const readOnlyHint = isLayerLocked
+    ? t("collaborate.layerLockedHint")
+    : t("collaborate.viewOnlyHint");
   const refreshConfig = getLayerRefreshConfig(layer);
   const refreshStatus: LayerRefreshStatus | undefined =
     transientRefreshStatus ??
@@ -238,12 +290,18 @@ export function LayerRow({
           }
         : undefined);
   const isRefreshing = refreshStatus?.type === "refreshing";
+  // Compact rows keep only the header line; the selected row (and any row
+  // mid-rename or mid-edit) still shows its slider and actions.
+  const [compactLayerList] = useCompactLayerList();
+  const showDetails = !compactLayerList || selected || editing || geometryEditActive;
   return (
     <div
-      data-layer-card=""
       data-testid="layer-row"
       data-layer-name={layer.name}
-      className={`relative min-w-0 max-w-full rounded-md border p-2 transition-colors ${
+      data-layer-id={layer.id}
+      className={`relative min-w-0 max-w-full rounded-md border transition-colors ${
+        showDetails ? "p-2" : "px-2 py-0.5"
+      } ${
         selected
           ? "border-primary bg-primary/5"
           : "border-border bg-background hover:border-muted-foreground/40 hover:bg-muted/20"
@@ -260,23 +318,14 @@ export function LayerRow({
             }
           : undefined
       }
-      onDragOver={(e) => onDragOver(e, layer.id)}
-      onDrop={(e) => onDrop(e, layer.id, displayIndex)}
-      onDragEnd={onDragEnd}
-      aria-pressed={selected}
+      // A listitem, not a button: the card holds a dozen controls of its own,
+      // and an interactive element must not nest others (axe
+      // `nested-interactive`). Clicking anywhere on the card still selects
+      // for the mouse; the keyboard and assistive-technology path is the
+      // name button below, which carries the selection state.
+      role="listitem"
+      aria-level={group ? groupDepth(group) + 2 : 1}
       onClick={(e) => onSelect(e, layer.id)}
-      onKeyDown={(e) => {
-        // Only act on the card itself: preventDefault here would
-        // otherwise cancel the Enter activation of the action
-        // buttons nested inside it.
-        if (e.target !== e.currentTarget) return;
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          selectOnlyLayer(layer.id);
-        }
-      }}
-      role="button"
-      tabIndex={0}
     >
       {dropTarget && draggedDisplayIndex > displayIndex && (
         <div className="pointer-events-none absolute -top-1 left-2 right-2 h-1 rounded-full bg-primary shadow-[0_0_0_2px_hsl(var(--background))]" />
@@ -285,23 +334,34 @@ export function LayerRow({
         <div className="pointer-events-none absolute -bottom-1 left-2 right-2 h-1 rounded-full bg-primary shadow-[0_0_0_2px_hsl(var(--background))]" />
       )}
       <div className="flex min-w-0 items-center gap-1">
+        {/* Dedicated non-scroll drag grip (`touch-none` prevents browser
+            vertical pan from cancelling an active reorder drag while the rest
+            of the layer row scrolls naturally). */}
         <span
           role="button"
           tabIndex={0}
-          draggable
           title={t("layers.dragToReorder")}
           aria-label={t("layers.dragNamedToReorder", {
             name: layer.name,
           })}
-          className="cursor-grab rounded p-0.5 text-muted-foreground hover:bg-muted active:cursor-grabbing"
+          className={`select-none cursor-grab rounded p-0.5 text-muted-foreground hover:bg-muted active:cursor-grabbing touch-none ${
+            touchUi ? "inline-flex min-h-11 min-w-9 items-center justify-center" : ""
+          }`}
           onClick={(e: ReactMouseEvent) => e.stopPropagation()}
-          onDragStart={(e) => onDragStart(e, layer.id)}
+          onPointerDown={(e) => onPointerDown(e, layer.id)}
+          onPointerMove={onPointerMove}
+          onPointerUp={onPointerUp}
+          onPointerCancel={onPointerCancel}
+          onLostPointerCapture={onPointerCancel}
         >
           <GripVertical className="h-3.5 w-3.5" />
         </span>
         <button
           type="button"
-          className="rounded p-0.5 hover:bg-muted"
+          className="rounded p-0.5 hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
+          // A guest cannot change a host-locked layer, nor anything in a
+          // view-only session: the relay would refuse the change (#3477).
+          disabled={!layerEditable}
           // The eye stays the layer's *own* switch even while a
           // group hides it — showing EyeOff here would offer a
           // "Show layer" that turns the layer's own toggle off,
@@ -310,10 +370,11 @@ export function LayerRow({
           // Same string for the tooltip and the accessible name,
           // so the group-hidden context reaches a screen reader
           // and not only a sighted hover.
-          title={visibilityToggleLabel}
+          title={layerEditable ? visibilityToggleLabel : readOnlyHint}
           aria-label={visibilityToggleLabel}
           onClick={(e) => {
             e.stopPropagation();
+            if (!layerEditable) return;
             setLayerVisibility(layer.id, !layer.visible);
           }}
         >
@@ -349,24 +410,37 @@ export function LayerRow({
             }}
           />
         ) : (
-          <span
-            className={`min-w-0 flex-1 truncate text-sm font-medium ${
+          // The row's selection control. Its click bubbles to the card's
+          // handler, so Enter/Space selects the layer and a Shift/Ctrl click
+          // still extends or toggles the multi-selection.
+          <button
+            type="button"
+            aria-pressed={selected}
+            data-layer-select=""
+            className={`min-w-0 flex-1 truncate rounded text-start text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
               groupHidden ? "text-muted-foreground" : ""
             }`}
-            title={
+            // Lead with the full name: the visible label truncates.
+            title={`${layer.name}\n${
               isLayerLocked
                 ? t("collaborate.layerLockedHint")
                 : groupHidden
                   ? `${t("layers.hiddenByGroup")} — ${t("layers.doubleClickToRename")}`
                   : t("layers.doubleClickToRename")
-            }
+            }`}
             onDoubleClick={(e: ReactMouseEvent) => {
               e.stopPropagation();
               if (layerEditable) beginRename(layer);
             }}
+            // F2 is the keyboard counterpart of the double-click rename.
+            onKeyDown={(e) => {
+              if (e.key !== "F2" || !layerEditable) return;
+              e.preventDefault();
+              beginRename(layer);
+            }}
           >
             {layer.name}
-          </span>
+          </button>
         )}
         {isLayerLocked && (
           <span title={t("collaborate.layerLockedHint")}>
@@ -386,6 +460,32 @@ export function LayerRow({
             />
           </span>
         )}
+        {/* Server-enforced saved view indicator (issue #1675). Only shown on
+            server-backed per-request layers with an active view reference. */}
+        {savedViewRef &&
+          (() => {
+            const matchingSavedView =
+              layer.savedView?.name === savedViewRef ? layer.savedView : undefined;
+            const displayName = matchingSavedView?.label ?? savedViewRef;
+            return (
+              <span
+                title={
+                  matchingSavedView?.filterSummary
+                    ? t("layers.savedViewBadgeWithSummary", {
+                        name: displayName,
+                        summary: matchingSavedView.filterSummary,
+                      })
+                    : t("layers.savedViewBadge", { name: displayName })
+                }
+              >
+                <ShieldCheck
+                  className="h-3 w-3 shrink-0 text-primary"
+                  role="img"
+                  aria-label={t("layers.savedViewBadge", { name: displayName })}
+                />
+              </span>
+            );
+          })()}
         {/* The 3D globe renders a subset of the layer kinds the
             2D map does (#2217). An unsupported layer stays in the
             project and comes back when MapLibre does, so flag the
@@ -418,7 +518,7 @@ export function LayerRow({
         )}
         {arcgisPrimary &&
           !isCesiumOnlyLayer(layer) &&
-          !isArcgisSupportedLayer(layer, deckOverlay) && (
+          !isArcgisSupportedLayer(layer, deckOverlay, arcgisScene) && (
             <span
               title={t("renderer.layerArcgisUnsupported")}
               className="shrink-0 rounded-sm bg-muted px-1 text-[10px] uppercase text-muted-foreground"
@@ -435,7 +535,7 @@ export function LayerRow({
           kinds Cesium actually draws — a kind it cannot draw (e.g.
           duckdb-query) keeps its message while the globe is primary. */}
       {(!cesiumPrimary || !isCesiumSupportedLayerType(layer)) &&
-        (!arcgisPrimary || !isArcgisSupportedLayer(layer, deckOverlay)) &&
+        (!arcgisPrimary || !isArcgisSupportedLayer(layer, deckOverlay, arcgisScene)) &&
         isPlaceholderLayer(layer) && (
           <p className="mt-1 text-[10px] text-amber-600">{placeholderMessage(layer)}</p>
         )}
@@ -454,6 +554,9 @@ export function LayerRow({
         >
           {refreshStatus.message}
         </p>
+      )}
+      {arcgisEditsUnsent && !refreshStatus && (
+        <p className="mt-1 text-[10px] text-amber-600">{t("layers.arcgisEditsUnsent")}</p>
       )}
       {geometryEditActive && (
         <div className="mt-1 flex items-center gap-1 rounded-sm bg-primary/10 px-1.5 py-1">
@@ -492,152 +595,212 @@ export function LayerRow({
           slider is only shown when the plugin bridged a setter for
           it — otherwise it would move with no effect (#1445) — or
           when the primary renderer draws the layer itself. */}
-      {(!pluginOwnsPaint(layer) ||
-        supportsBridgedOpacity(layer.id) ||
-        rendererAppliesOpacity(layer, primaryRenderer)) && (
-        <LayerOpacitySlider
-          label={t("layers.opacity")}
-          ariaLabel={t("layers.opacityFor", { name: layer.name })}
-          value={layer.opacity}
-          onChange={(v) => setLayerOpacity(layer.id, v)}
-        />
-      )}
-      <div className="mt-2 flex flex-wrap gap-1">
-        <Button
-          variant="ghost"
-          size="icon"
-          className="h-7 w-7"
-          title={t("layers.moveUp")}
-          aria-label={t("layers.moveUp")}
-          onClick={(e) => {
-            e.stopPropagation();
-            reorderLayer(layer.id, "up");
-          }}
-        >
-          <ChevronUp className="h-3.5 w-3.5" />
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          className="h-7 w-7"
-          title={t("layers.moveDown")}
-          aria-label={t("layers.moveDown")}
-          onClick={(e) => {
-            e.stopPropagation();
-            reorderLayer(layer.id, "down");
-          }}
-        >
-          <ChevronDown className="h-3.5 w-3.5" />
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          className="h-7 w-7"
-          title={t("layers.zoomToLayer")}
-          aria-label={t("layers.zoomToLayer")}
-          onClick={(e) => {
-            e.stopPropagation();
-            mapControllerRef.current?.fitLayer(layer);
-          }}
-        >
-          <ZoomIn className="h-3.5 w-3.5" />
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          className={`h-7 w-7 ${
-            identifyActive
-              ? "border border-primary bg-primary text-primary-foreground shadow-xs hover:bg-primary/90 hover:text-primary-foreground"
-              : ""
-          }`}
-          title={identifyLabel}
-          aria-label={identifyLabel}
-          disabled={!canIdentify || geometryEditActive}
-          onClick={(e) => {
-            e.stopPropagation();
-            if (!canIdentify) return;
-            selectLayer(layer.id);
-            setIdentifyLayer(identifyActive ? null : layer.id);
-          }}
-        >
-          <MousePointerClick className="h-3.5 w-3.5" />
-        </Button>
-        {onOpenStylePanel && (
+      {showDetails &&
+        (!pluginOwnsPaint(layer) ||
+          supportsBridgedOpacity(layer.id) ||
+          rendererAppliesOpacity(layer, primaryRenderer)) && (
+          <LayerOpacitySlider
+            label={t("layers.opacity")}
+            ariaLabel={t("layers.opacityFor", { name: layer.name })}
+            value={layer.opacity}
+            disabled={!layerEditable}
+            disabledHint={readOnlyHint}
+            onChange={(v) => setLayerOpacity(layer.id, v)}
+          />
+        )}
+      {showDetails && (
+        <div className="mt-2 flex flex-wrap gap-1">
           <Button
             variant="ghost"
             size="icon"
             className="h-7 w-7"
-            title={t("layers.openStylePanel")}
-            aria-label={t("layers.openStylePanel")}
+            title={t("layers.moveUp")}
+            aria-label={t("layers.moveUp")}
             onClick={(e) => {
               e.stopPropagation();
-              selectLayer(layer.id);
-              onOpenStylePanel();
+              reorderLayer(layer.id, "up");
             }}
           >
-            <Palette className="h-3.5 w-3.5" />
+            <ChevronUp className="h-3.5 w-3.5" />
           </Button>
-        )}
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7"
+            title={t("layers.moveDown")}
+            aria-label={t("layers.moveDown")}
+            onClick={(e) => {
+              e.stopPropagation();
+              reorderLayer(layer.id, "down");
+            }}
+          >
+            <ChevronDown className="h-3.5 w-3.5" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7"
+            title={t("layers.zoomToLayer")}
+            aria-label={t("layers.zoomToLayer")}
+            onClick={(e) => {
+              e.stopPropagation();
+              const controller = mapControllerRef.current;
+              // A layer with no known extent (e.g. a bare `{z}/{x}/{y}` vector
+              // tile URL viewed nowhere near its data), or one wholly outside
+              // the area a custom map CRS shows, cannot be framed; say so
+              // rather than leave the button looking broken.
+              if (controller && !controller.fitLayer(layer)) {
+                notify.info(
+                  controller.isLayerOutsideMapCrs?.(layer)
+                    ? t("layers.zoomToLayerOutsideMapCrs", { name: layer.name })
+                    : t("layers.zoomToLayerUnknownExtent", { name: layer.name }),
+                );
+              }
+            }}
+          >
+            <ZoomIn className="h-3.5 w-3.5" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            className={`h-7 w-7 ${
+              identifyActive
+                ? "border border-primary bg-primary text-primary-foreground shadow-xs hover:bg-primary/90 hover:text-primary-foreground"
+                : ""
+            }`}
+            title={identifyLabel}
+            aria-label={identifyLabel}
+            disabled={!canIdentify || geometryEditActive}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (!canIdentify) return;
+              activateLayerPreservingSelection(layer.id);
+              setIdentifyLayer(identifyActive ? null : layer.id);
+            }}
+          >
+            <MousePointerClick className="h-3.5 w-3.5" />
+          </Button>
+          {onOpenStylePanel && (
             <Button
               variant="ghost"
               size="icon"
-              className={`h-7 w-7 ${
-                refreshConfig.enabled ? "border border-primary text-primary" : ""
-              }`}
-              title={t("layers.layerActions")}
-              aria-label={t("layers.layerActions")}
-              onClick={(e: ReactMouseEvent) => e.stopPropagation()}
+              className="h-7 w-7"
+              title={t("layers.openStylePanel")}
+              aria-label={t("layers.openStylePanel")}
+              onClick={(e) => {
+                e.stopPropagation();
+                activateLayerPreservingSelection(layer.id);
+                onOpenStylePanel();
+              }}
             >
-              <MoreHorizontal className="h-3.5 w-3.5" />
+              <Palette className="h-3.5 w-3.5" />
             </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" onClick={(e: ReactMouseEvent) => e.stopPropagation()}>
-            <LayerActionsMenuItems
-              shared={menu}
-              layer={layer}
-              layerCaps={layerCaps}
-              layerRendered={layerRendered}
-              identifyOwnsClicks={identifyOwnsClicks}
-              geometryEditActive={geometryEditActive}
-              geometryEditElsewhere={geometryEditElsewhere}
-              isLayerLocked={isLayerLocked}
-              layerEditable={layerEditable}
-              refreshConfig={refreshConfig}
-              isRefreshing={isRefreshing}
-            />
-          </DropdownMenuContent>
-        </DropdownMenu>
-        <Button
-          variant="ghost"
-          size="icon"
-          className="h-7 w-7"
-          title={t("layers.metadata")}
-          aria-label={t("layers.metadata")}
-          onClick={(e) => {
-            e.stopPropagation();
-            onOpenMetadata(layer);
-          }}
-        >
-          <Info className="h-3.5 w-3.5" />
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          className="h-7 w-7 text-destructive disabled:opacity-40"
-          title={!layerEditable ? t("collaborate.layerLockedHint") : t("layers.removeLayer")}
-          aria-label={t("layers.removeLayer")}
-          disabled={!layerEditable}
-          onClick={(e) => {
-            e.stopPropagation();
-            if (!layerEditable) return;
-            onRequestRemove(layer);
-          }}
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-        </Button>
-      </div>
+          )}
+          {touchUi ? (
+            <>
+              <Button
+                variant="ghost"
+                size="icon"
+                data-testid="layer-row-touch-actions"
+                className={`h-10 w-10 ${
+                  refreshConfig.enabled ? "border border-primary text-primary" : ""
+                }`}
+                title={t("layers.layerActions")}
+                aria-label={t("layers.layerActions")}
+                onClick={(e: ReactMouseEvent) => {
+                  e.stopPropagation();
+                  setTouchActionsOpen(true);
+                }}
+              >
+                <MoreHorizontal className="h-4 w-4" />
+              </Button>
+              <LayerActionsTouchSheet
+                open={touchActionsOpen}
+                onOpenChange={setTouchActionsOpen}
+                shared={menu}
+                layer={layer}
+                layerCaps={layerCaps}
+                layerRendered={layerRendered}
+                canIdentify={canIdentify}
+                identifyActive={identifyActive}
+                identifyOwnsClicks={identifyOwnsClicks}
+                identifyLabel={identifyLabel}
+                geometryEditActive={geometryEditActive}
+                geometryEditElsewhere={geometryEditElsewhere}
+                isLayerLocked={isLayerLocked}
+                isRefreshing={isRefreshing}
+                layerEditable={layerEditable}
+                readOnlyHint={readOnlyHint}
+                onOpenMetadata={onOpenMetadata}
+                onRequestRemove={onRequestRemove}
+              />
+            </>
+          ) : (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className={`h-7 w-7 ${
+                    refreshConfig.enabled ? "border border-primary text-primary" : ""
+                  }`}
+                  title={t("layers.layerActions")}
+                  aria-label={t("layers.layerActions")}
+                  onClick={(e: ReactMouseEvent) => e.stopPropagation()}
+                >
+                  <MoreHorizontal className="h-3.5 w-3.5" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent
+                align="end"
+                onClick={(e: ReactMouseEvent) => e.stopPropagation()}
+              >
+                <LayerActionsMenuItems
+                  shared={menu}
+                  layer={layer}
+                  layerCaps={layerCaps}
+                  layerRendered={layerRendered}
+                  identifyOwnsClicks={identifyOwnsClicks}
+                  geometryEditActive={geometryEditActive}
+                  geometryEditElsewhere={geometryEditElsewhere}
+                  isLayerLocked={isLayerLocked}
+                  layerEditable={layerEditable}
+                  refreshConfig={refreshConfig}
+                  isRefreshing={isRefreshing}
+                />
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7"
+            title={t("layers.metadata")}
+            aria-label={t("layers.metadata")}
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenMetadata(layer);
+            }}
+          >
+            <Info className="h-3.5 w-3.5" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7 text-destructive disabled:opacity-40"
+            title={!layerEditable ? readOnlyHint : t("layers.removeLayer")}
+            aria-label={t("layers.removeLayer")}
+            disabled={!layerEditable}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (!layerEditable) return;
+              onRequestRemove(layer);
+            }}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

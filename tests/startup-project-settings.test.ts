@@ -21,6 +21,10 @@ describe("startup project settings", () => {
       globeByDefault: true,
       center: [-100, 40],
       zoom: 2,
+      layerStyles: null,
+      layers: null,
+      openS3Browser: false,
+      allowLiveMcp: false,
     });
   });
 
@@ -43,6 +47,10 @@ describe("startup project settings", () => {
         globeByDefault: false,
         center: [-84.388, 33.749],
         zoom: 10.25,
+        layerStyles: null,
+        layers: null,
+        openS3Browser: false,
+        allowLiveMcp: false,
       },
     );
   });
@@ -53,6 +61,29 @@ describe("startup project settings", () => {
       normalizeDesktopSettings({ startup: { globeByDefault: "no" } }).startup.globeByDefault,
       true,
     );
+  });
+
+  it("opens the S3 Browser at startup only when explicitly enabled", () => {
+    assert.equal(
+      normalizeDesktopSettings({ startup: { openS3Browser: true } }).startup.openS3Browser,
+      true,
+    );
+    assert.equal(
+      normalizeDesktopSettings({ startup: { openS3Browser: "yes" } }).startup.openS3Browser,
+      false,
+    );
+  });
+
+  it("allows Live MCP at startup only when explicitly enabled", () => {
+    assert.equal(
+      normalizeDesktopSettings({ startup: { allowLiveMcp: true } }).startup.allowLiveMcp,
+      true,
+    );
+    assert.equal(
+      normalizeDesktopSettings({ startup: { allowLiveMcp: "yes" } }).startup.allowLiveMcp,
+      false,
+    );
+    assert.equal(normalizeDesktopSettings({}).startup.allowLiveMcp, false);
   });
 
   it("normalizes the empty-workspace camera", () => {

@@ -286,6 +286,16 @@ describe("createWmsGetCapabilitiesUrl", () => {
     assert.equal(params.get("LAYERS"), null);
     assert.equal(params.get("token"), "abc");
   });
+
+  it("keeps outputFormat, which portals publish on their capabilities URLs", () => {
+    const url = new URL(
+      createWmsGetCapabilitiesUrl(
+        "https://x.test/ows?service=WMS&version=1.3.0&request=GetCapabilities&outputFormat=application/xml",
+      ),
+    );
+    assert.equal(url.searchParams.get("outputFormat"), "application/xml");
+    assert.equal(url.searchParams.get("REQUEST"), "GetCapabilities");
+  });
 });
 
 describe("createWfsGetCapabilitiesUrl", () => {
@@ -328,6 +338,20 @@ describe("stripOgcOperationParams", () => {
     assert.equal(
       stripOgcOperationParams("https://x.test/wms?REQUEST=GetMap&LAYERS=a&token=abc", "WMS"),
       "https://x.test/wms?token=abc",
+    );
+  });
+
+  it("drops outputFormat from a WMS endpoint, case-insensitively", () => {
+    assert.equal(
+      stripOgcOperationParams(
+        "https://x.test/ows?service=WMS&version=1.3.0&request=GetCapabilities&outputFormat=application/xml&token=abc",
+        "WMS",
+      ),
+      "https://x.test/ows?token=abc",
+    );
+    assert.equal(
+      stripOgcOperationParams("https://x.test/ows?OUTPUTFORMAT=text/xml", "WMS"),
+      "https://x.test/ows",
     );
   });
 
@@ -401,6 +425,47 @@ describe("savedPostgresConnectionLabel", () => {
       savedPostgresConnectionLabel("postgres://user:secret@host:5432/db"),
       "postgres://user:****@host:5432/db",
     );
+  });
+
+  it("masks a password passed as a URI query parameter", () => {
+    assert.equal(
+      savedPostgresConnectionLabel(
+        "postgresql://gis@db.example.com/city?sslmode=require&password=secret&SSLPassword=key",
+      ),
+      "postgresql://gis@db.example.com/city?sslmode=require&password=****&SSLPassword=****",
+    );
+  });
+
+  it("masks a URI that the URL parser reads as an opaque path", () => {
+    // Chromium before 130 parsed `postgresql:` with an empty host and the
+    // password left in the path.
+    const realUrl = globalThis.URL;
+    globalThis.URL = class extends realUrl {
+      override get host() {
+        return "";
+      }
+      override get password() {
+        return "";
+      }
+    } as typeof URL;
+    try {
+      assert.equal(
+        savedPostgresConnectionLabel(
+          "postgresql://gis:secret@db.example.com/city?password=two&sslmode=require",
+        ),
+        "postgresql://gis:****@db.example.com/city?password=****&sslmode=require",
+      );
+      // A port and an `@` in the query are not a user:password pair.
+      const portOnly = "postgresql://host:5432/db?application_name=a@b";
+      assert.equal(savedPostgresConnectionLabel(portOnly), portOnly);
+    } finally {
+      globalThis.URL = realUrl;
+    }
+  });
+
+  it("leaves a URI query without a password untouched", () => {
+    const connection = "postgresql://gis@db.example.com/city?options=-c%20search_path%3Dgis";
+    assert.equal(savedPostgresConnectionLabel(connection), connection);
   });
 
   it("masks the password in a keyword connection string", () => {

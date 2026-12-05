@@ -7,6 +7,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { readFile } from "@tauri-apps/plugin-fs";
 import i18next from "i18next";
+import { notifyFileReadFailed } from "./notify-read-failure";
 import type { GeotaggedPhotoResult } from "../geotagged-photos";
 // Only the filename predicates are imported statically; the importer itself is
 // loaded with `import()` when photos are read, keeping it off the boot path.
@@ -20,6 +21,7 @@ import {
   RASTER_DROP_EXTENSIONS,
 } from "./paths";
 import { toArrayBuffer } from "./shared";
+import { notifyNativeDataCopies, pickNativeDataFiles } from "./native-data-copy";
 
 export interface DroppedRaster {
   name: string;
@@ -104,7 +106,7 @@ export async function readRasterFileAtPath(path: string): Promise<string> {
  */
 export async function pickLocalRasterFiles(): Promise<{ file: File | string; path: string }[]> {
   if (!isTauri()) return [];
-  const selected = await open({
+  const selected = await pickNativeDataFiles({
     multiple: true,
     filters: [
       {
@@ -123,8 +125,10 @@ export async function pickLocalRasterFiles(): Promise<{ file: File | string; pat
       picked.push({ file: await readRasterFileAtPath(path), path });
     } catch (error) {
       console.warn(`Could not read the selected raster "${path}".`, error);
+      notifyFileReadFailed(path, error);
     }
   }
+  notifyNativeDataCopies(picked.map(({ path }) => path));
   return picked;
 }
 
@@ -175,6 +179,7 @@ export async function pickImageFilesWithFallback(): Promise<File[]> {
         files.push(new File([bytes], browserSafeFileName(path)));
       } catch (error) {
         console.warn(`Could not read the selected image "${path}".`, error);
+        notifyFileReadFailed(path, error);
       }
     }
     return files;
@@ -223,6 +228,7 @@ export async function loadDroppedPhotoPaths(paths: string[]): Promise<GeotaggedP
       files.push(new File([toArrayBuffer(await readFile(path))], browserSafeFileName(path)));
     } catch (error) {
       console.warn(`Could not read dropped image "${path}".`, error);
+      notifyFileReadFailed(path, error);
     }
   }
   if (!files.length) return null;

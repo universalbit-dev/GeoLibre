@@ -50,11 +50,31 @@ export const PROVIDER_FIELDS = {
       required: true,
     },
   ],
+  // Signed in under Settings → AI Providers instead of a key.
+  chatgpt: [],
   openrouter: [
     {
       envKey: "OPENROUTER_API_KEY",
       labelKey: "settings.ai.field.apiKey",
       placeholderKey: "settings.ai.placeholder.openrouterKey",
+      secret: true,
+      required: true,
+    },
+  ],
+  vercel: [
+    {
+      envKey: "AI_GATEWAY_API_KEY",
+      labelKey: "settings.ai.field.apiKey",
+      placeholderKey: "settings.ai.placeholder.vercelKey",
+      secret: true,
+      required: true,
+    },
+  ],
+  trustedrouter: [
+    {
+      envKey: "TRUSTEDROUTER_API_KEY",
+      labelKey: "settings.ai.field.apiKey",
+      placeholderKey: "settings.ai.placeholder.trustedrouterKey",
       secret: true,
       required: true,
     },
@@ -71,13 +91,10 @@ export const PROVIDER_FIELDS = {
       // reads "configured".
       aliases: ["OLLAMA_HOST"],
     },
-    {
-      envKey: "OLLAMA_MODEL",
-      labelKey: "settings.ai.field.model",
-      placeholderKey: "settings.ai.placeholder.ollamaModel",
-      secret: false,
-      required: false,
-    },
+    // No OLLAMA_MODEL field: the profile's model selector is the one place to
+    // set the model (any installed id, tag included), so a second box cannot
+    // disagree with it. The OS `OLLAMA_MODEL` still seeds a new profile's model
+    // through `defaultModelFor`.
   ],
   bedrock: [
     {
@@ -109,6 +126,7 @@ export const PROVIDER_FIELDS = {
       required: false,
     },
   ],
+  webgpu: [],
   custom: [
     {
       envKey: "OPENAI_COMPATIBLE_BASE_URL",
@@ -144,6 +162,11 @@ export const PROVIDER_DOCS_URL: Partial<Record<AssistantProviderId, string>> = {
   anthropic: "https://console.anthropic.com/settings/keys",
   openai: "https://platform.openai.com/api-keys",
   openrouter: "https://openrouter.ai/settings/keys",
+  vercel: "https://vercel.com/docs/ai-gateway/authentication-and-byok",
+  trustedrouter: "https://trustedrouter.com",
   ollama: "https://ollama.com/download",
   bedrock: "https://docs.aws.amazon.com/bedrock/latest/userguide/getting-started.html",
 };
+
+/** Setup documentation for driving the open desktop map through GeoLibre's MCP server. */
+export const MCP_DOCS_URL = "https://geolibre.app/mcp/";

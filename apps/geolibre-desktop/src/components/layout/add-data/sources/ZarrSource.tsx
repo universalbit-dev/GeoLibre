@@ -1,16 +1,17 @@
 import { Input, Label, Select } from "@geolibre/ui";
 import { useAppStore, VECTOR_COLOR_RAMPS } from "@geolibre/core";
-import { addZarrRasterLayer } from "@geolibre/plugins";
+import { addZarrRasterLayer } from "@geolibre/plugins/component-helpers";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { createAppAPI } from "../../../../hooks/usePlugins";
 import { ZARR_GLOBE_SAMPLES, type ZarrSample } from "../constants";
 import { AddDataSourceForm, SampleDataSelect, useAddDataSource } from "../shared";
 
-export function ZarrSource() {
+/** Renders the Add Zarr form, prefilled with a store URL from a `?add=zarr` deep link. */
+export function ZarrSource({ initialUrl = "" }: { initialUrl?: string }) {
   const { t } = useTranslation();
   const source = useAddDataSource(t("toolbar.item.zarrLayer"));
-  const [url, setUrl] = useState("");
+  const [url, setUrl] = useState(initialUrl);
   const [variable, setVariable] = useState("");
   const [crs, setCrs] = useState("");
   const [min, setMin] = useState("0"),
@@ -21,6 +22,7 @@ export function ZarrSource() {
   const [sample, setSample] = useState<ZarrSample | null>(null);
   // The samples are the stores the globe's zarr-cesium provider was checked
   // against; the ArcGIS view reads Zarr through its own, stricter grid reader.
+  // eslint-disable-next-line local/no-renderer-kind-checks -- the samples were verified against the Cesium provider
   const nativeGlobe = useAppStore((s) => s.primaryRenderer === "cesium");
   const selectSample = (next: ZarrSample) => {
     setSample(next);

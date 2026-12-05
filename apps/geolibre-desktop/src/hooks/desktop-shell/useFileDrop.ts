@@ -1,6 +1,8 @@
-import { useAppStore } from "@geolibre/core";
+import { shouldZoomToNewLayers, useAppStore } from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
-import { addVectorFileToMap, prepareRasterControl } from "@geolibre/plugins";
+import { addVectorFileToMap } from "@geolibre/plugins/maplibre-vector";
+import { listFileHandlers } from "@geolibre/plugins/runtime";
+import { prepareRasterControl } from "@geolibre/plugins/maplibre-raster";
 import type { TFunction } from "i18next";
 import {
   type Dispatch,
@@ -13,6 +15,20 @@ import {
   useState,
 } from "react";
 import { importGeoPackageDrops } from "../../lib/geopackage-drop";
+import { readableDropPaths } from "../../lib/sandbox-drop";
+import {
+  captureDroppedDirectories,
+  offerBrowserDrop,
+  offerDesktopDrop,
+  reportFileHandlerDrop,
+} from "../../lib/plugin-file-drop";
+import {
+  type DroppedPointCloud,
+  dropErrorMessage,
+  importPointCloudDrops,
+  isPointCloudFileName,
+  readDroppedPointClouds,
+} from "../../lib/lidar-drop";
 import type { GeotaggedPhotoResult } from "../../lib/geotagged-photos";
 import { isPhotoDropFileName } from "../../lib/photo-file-names";
 import {
@@ -98,6 +114,18 @@ export function useFileDrop({
   const deploymentCapabilities = useAppStore((s) => s.deploymentCapabilities);
   const dropDisabled = layoutOptions.viewer || !deploymentCapabilities.has("data:add");
 
+  // LAS/LAZ/COPC files load into the LiDAR control, not the vector/raster pipeline.
+  const addPointClouds = useCallback(
+    (clouds: DroppedPointCloud[]) =>
+      importPointCloudDrops(clouds, {
+        app: createAppAPI(mapControllerRef),
+        setMessage: setDropMessage,
+        setError: setDropError,
+        t,
+      }),
+    [mapControllerRef, setDropError, setDropMessage, t],
+  );
+
   useEffect(() => {
     if (!isTauri() || dropDisabled) return;
 
@@ -132,10 +160,11 @@ export function useFileDrop({
           // Matches the browser drop handler: a warning about a previous file
           // must not linger over an unrelated drop.
           setCrsWarning(null);
-          setDropMessage("Importing data...");
+          setDropMessage(t("toolbar.fileDrop.importing"));
 
           try {
-            const paths = event.payload.paths;
+            const paths = await readableDropPaths(event.payload.paths, setDropError, t);
+            if (paths.length === 0) return setDropMessage(null);
             const projectPaths = paths.filter(isGeoLibreProjectFileName);
             if (projectPaths.length > 0) {
               if (!deploymentCapabilities.has("project:edit")) {
@@ -156,8 +185,19 @@ export function useFileDrop({
             // OSM PBF files split into three layers, so they bypass the normal
             // single-FeatureCollection pipeline (which would otherwise route a
             // .pbf to DuckDB ST_Read and merge it).
-            const pbfPaths = paths.filter((path) => isOsmPbfFileName(path));
-            const otherPaths = paths.filter((path) => !isOsmPbfFileName(path));
+            const offer = await offerDesktopDrop(paths, listFileHandlers());
+            const handledByPlugin = reportFileHandlerDrop(offer, setDropMessage, setDropError, t);
+            const pbfPaths = offer.unclaimed.filter((path) => isOsmPbfFileName(path));
+            const cloudPaths = offer.unclaimed.filter((path) => isPointCloudFileName(path));
+            const otherPaths = offer.unclaimed.filter(
+              (path) => !isOsmPbfFileName(path) && !isPointCloudFileName(path),
+            );
+            const onReadError = (name: string, error: unknown) =>
+              setDropError(dropErrorMessage(name, error));
+            await addPointClouds(
+              await readDroppedPointClouds(cloudPaths, readLocalFileBytes, onReadError),
+            );
+            const handledElsewhere = handledByPlugin || pbfPaths.length + cloudPaths.length > 0;
 
             if (pbfPaths.length > 0) {
               const { readFile, stat } = await import("@tauri-apps/plugin-fs");
@@ -173,14 +213,12 @@ export function useFileDrop({
                     // few webview builds may suppress JS dialogs, in which case
                     // it returns false and the file is skipped.
                     if (
-                      !window.confirm(
-                        `${name} is about ${sizeMb} MB. Parsing it may use a lot of memory. Continue?`,
-                      )
+                      !window.confirm(t("toolbar.fileDrop.largeOsmPbfConfirm", { name, sizeMb }))
                     ) {
                       continue;
                     }
                   }
-                  setDropMessage(`Parsing ${name}…`);
+                  setDropMessage(t("toolbar.fileDrop.parsing", { name }));
                   const bytes = await readFile(path);
                   // Guard against a subview Uint8Array: .buffer would include
                   // extra bytes and corrupt the parse, so slice to the exact view.
@@ -198,13 +236,13 @@ export function useFileDrop({
                     path,
                     layers,
                   );
-                  if (added > 0 && layers.bounds) {
+                  if (added > 0 && layers.bounds && shouldZoomToNewLayers()) {
                     mapControllerRef.current?.fitBounds(layers.bounds);
                   }
                   setDropMessage(
                     added > 0
-                      ? `Added ${added} layer${added === 1 ? "" : "s"} from ${name}.`
-                      : `No features found in ${name}.`,
+                      ? t("toolbar.fileDrop.addedOsmPbfLayers", { count: added, name })
+                      : t("toolbar.fileDrop.osmPbfNoFeatures", { name }),
                   );
                 } catch (err) {
                   // Isolate per-file failures so one bad PBF doesn't abandon the
@@ -213,9 +251,10 @@ export function useFileDrop({
                   setDropError(
                     err instanceof OsmPbfTooLargeError
                       ? t("toolbar.error.osmPbfTooLarge")
-                      : `Could not parse ${name}: ${
-                          err instanceof Error ? err.message : String(err)
-                        }`,
+                      : t("toolbar.fileDrop.couldNotParse", {
+                          name,
+                          message: err instanceof Error ? err.message : String(err),
+                        }),
                   );
                 }
               }
@@ -257,16 +296,18 @@ export function useFileDrop({
                 importedLayers.length > 0 ||
                 rasterCount > 0 ||
                 containers.layerCount > 0 ||
-                (pbfPaths.length === 0 && photoResult === null && containers.count === 0)
+                (!handledElsewhere && photoResult === null && containers.count === 0)
               ) {
                 finishDrop(importedLayers, rasterCount, containers.layerCount);
-              } else if (pbfPaths.length === 0 && photoResult === null) {
+              } else if (!handledElsewhere && photoResult === null) {
                 setDropMessage(null);
               }
             }
           } catch (error) {
             setDropMessage(null);
-            setDropError(error instanceof Error ? error.message : "Could not import files.");
+            setDropError(
+              error instanceof Error ? error.message : t("toolbar.fileDrop.couldNotImport"),
+            );
           } finally {
             clearDropMessageLater();
           }
@@ -288,6 +329,7 @@ export function useFileDrop({
       unlisten?.();
     };
   }, [
+    addPointClouds,
     clearDropMessageLater,
     finishDrop,
     addDroppedRasters,
@@ -345,6 +387,7 @@ export function useFileDrop({
       // an uncancelled drop navigates away from the app.
       event.preventDefault();
       if (dropDisabled) return;
+      const folders = captureDroppedDirectories(event.dataTransfer);
       dragDepthRef.current = 0;
       setIsDraggingFiles(false);
       setDropError(null);
@@ -352,7 +395,7 @@ export function useFileDrop({
       // so it is cleared here instead: a warning about a previous file must not
       // linger over an unrelated drop.
       setCrsWarning(null);
-      setDropMessage("Importing data...");
+      setDropMessage(t("toolbar.fileDrop.importing"));
 
       try {
         const allFiles = Array.from(event.dataTransfer.files);
@@ -375,8 +418,15 @@ export function useFileDrop({
         // Handle them first, then run the rest through the normal pipeline —
         // finishDrop throws on an empty list, so only call it when non-PBF
         // files were dropped.
-        const pbfFiles = allFiles.filter((file) => isOsmPbfFileName(file.name));
-        const otherFiles = allFiles.filter((file) => !isOsmPbfFileName(file.name));
+        const offer = await offerBrowserDrop(allFiles, folders, listFileHandlers());
+        const handledByPlugin = reportFileHandlerDrop(offer, setDropMessage, setDropError, t);
+        const pbfFiles = offer.unclaimed.filter((file) => isOsmPbfFileName(file.name));
+        const cloudFiles = offer.unclaimed.filter((file) => isPointCloudFileName(file.name));
+        const otherFiles = offer.unclaimed.filter(
+          (file) => !isOsmPbfFileName(file.name) && !isPointCloudFileName(file.name),
+        );
+        await addPointClouds(cloudFiles.map((file) => ({ name: file.name, data: file })));
+        const handledElsewhere = handledByPlugin || pbfFiles.length + cloudFiles.length > 0;
 
         for (const file of pbfFiles) {
           // Mirror the file-picker path's large-file guard (parsing a huge
@@ -384,14 +434,12 @@ export function useFileDrop({
           if (file.size >= OSM_PBF_SIZE_WARN_BYTES) {
             const sizeMb = Math.round(file.size / (1024 * 1024));
             if (
-              !window.confirm(
-                `${file.name} is about ${sizeMb} MB. Parsing it may use a lot of memory. Continue?`,
-              )
+              !window.confirm(t("toolbar.fileDrop.largeOsmPbfConfirm", { name: file.name, sizeMb }))
             ) {
               continue;
             }
           }
-          setDropMessage(`Parsing ${file.name}…`);
+          setDropMessage(t("toolbar.fileDrop.parsing", { name: file.name }));
           let layers;
           try {
             layers = await loadOsmPbf(await file.arrayBuffer());
@@ -402,9 +450,10 @@ export function useFileDrop({
             setDropError(
               err instanceof OsmPbfTooLargeError
                 ? t("toolbar.error.osmPbfTooLarge")
-                : `Could not parse ${file.name}: ${
-                    err instanceof Error ? err.message : String(err)
-                  }`,
+                : t("toolbar.fileDrop.couldNotParse", {
+                    name: file.name,
+                    message: err instanceof Error ? err.message : String(err),
+                  }),
             );
             continue;
           }
@@ -414,13 +463,13 @@ export function useFileDrop({
             file.name,
             layers,
           );
-          if (added > 0 && layers.bounds) {
+          if (added > 0 && layers.bounds && shouldZoomToNewLayers()) {
             mapControllerRef.current?.fitBounds(layers.bounds);
           }
           setDropMessage(
             added > 0
-              ? `Added ${added} layer${added === 1 ? "" : "s"} from ${file.name}.`
-              : `No features found in ${file.name}.`,
+              ? t("toolbar.fileDrop.addedOsmPbfLayers", { count: added, name: file.name })
+              : t("toolbar.fileDrop.osmPbfNoFeatures", { name: file.name }),
           );
         }
 
@@ -465,21 +514,22 @@ export function useFileDrop({
             importedLayers.length > 0 ||
             rasterCount > 0 ||
             containers.layerCount > 0 ||
-            (pbfFiles.length === 0 && photoResult === null && containers.count === 0)
+            (!handledElsewhere && photoResult === null && containers.count === 0)
           ) {
             finishDrop(importedLayers, rasterCount, containers.layerCount);
-          } else if (pbfFiles.length === 0 && photoResult === null) {
+          } else if (!handledElsewhere && photoResult === null) {
             setDropMessage(null);
           }
         }
       } catch (error) {
         setDropMessage(null);
-        setDropError(error instanceof Error ? error.message : "Could not import files.");
+        setDropError(error instanceof Error ? error.message : t("toolbar.fileDrop.couldNotImport"));
       } finally {
         clearDropMessageLater();
       }
     },
     [
+      addPointClouds,
       clearDropMessageLater,
       finishDrop,
       addDroppedRasters,

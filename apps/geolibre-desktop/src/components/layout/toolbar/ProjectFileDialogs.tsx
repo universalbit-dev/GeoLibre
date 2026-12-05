@@ -10,16 +10,13 @@ import {
   Label,
 } from "@geolibre/ui";
 import { Loader2 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
-import {
-  LARGE_EMBED_WARNING_BYTES,
-  type RemoteSharedProjectTarget,
-  type ProjectFileActions,
+import type {
+  RemoteSharedProjectTarget,
+  ProjectFileActions,
 } from "../../../hooks/useProjectFileActions";
-import type { ArcgisProjectImportWarning } from "../../../lib/arcgis-project-import";
-import type { QgisProjectImportWarning } from "../../../lib/qgis-project-import";
 import {
   fetchSharedProjectVersions,
   shareHostLabel,
@@ -32,14 +29,18 @@ import {
   shareOAuthErrorKey,
   supportsShareOAuth,
 } from "../../../lib/share-oauth";
+import { RemoteSignInDialog } from "./RemoteSignInDialog";
 import { SaveTemplateDialog } from "../SaveTemplateDialog";
-import { ImportWarningList } from "./ImportWarningList";
+import { EmbedVectorDataDialog } from "./EmbedVectorDataDialog";
+import { ArcgisImportReportDialog } from "./ArcgisImportReportDialog";
+import { QgisImportReportDialog } from "./QgisImportReportDialog";
+import { SaveLayerEditsDialog } from "./SaveLayerEditsDialog";
 
 interface ProjectFileDialogsProps {
   projectFiles: ProjectFileActions;
 }
 
-/** The project-file dialogs: Open-from-URL, the error dialog, the save-name prompt, and the env-var strip prompt. */
+/** The project-file dialogs: the save-before-close prompt, Open-from-URL, the error dialog, the save-name prompt, and the env-var strip prompt. */
 export function ProjectFileDialogs({ projectFiles }: ProjectFileDialogsProps) {
   const { t } = useTranslation();
 
@@ -52,22 +53,6 @@ export function ProjectFileDialogs({ projectFiles }: ProjectFileDialogsProps) {
     lastSaveNamePrompt.current = projectFiles.saveNamePrompt;
   }
   const saveNameLabels = projectFiles.saveNamePrompt ?? lastSaveNamePrompt.current;
-
-  // Stable identities so the warning lists regroup only when the warnings change.
-  const describeArcgisWarning = useCallback(
-    (warning: ArcgisProjectImportWarning) =>
-      t(`toolbar.item.arcgisImportReason.${warning.reason}`, {
-        layerType: warning.layerType || t("toolbar.item.arcgisUnknownLayerType"),
-      }),
-    [t],
-  );
-  const describeQgisWarning = useCallback(
-    (warning: QgisProjectImportWarning) =>
-      t(`toolbar.item.qgisImportReason.${warning.reason}`, {
-        provider: warning.provider || t("toolbar.item.qgisUnknownProvider"),
-      }),
-    [t],
-  );
 
   return (
     <>
@@ -100,6 +85,41 @@ export function ProjectFileDialogs({ projectFiles }: ProjectFileDialogsProps) {
             <Button
               disabled={projectFiles.droppedProjectSaving}
               onClick={() => void projectFiles.resolveDroppedProjectPrompt("save")}
+            >
+              {t("common.save")}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={projectFiles.windowClosePromptOpen}
+        onOpenChange={(open: boolean) => {
+          if (!open) void projectFiles.resolveWindowClosePrompt("cancel");
+        }}
+      >
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{t("toolbar.windowClose.savePromptTitle")}</DialogTitle>
+            <DialogDescription>{t("toolbar.windowClose.savePromptDescription")}</DialogDescription>
+          </DialogHeader>
+          <div className="flex justify-end gap-2">
+            <Button
+              variant="outline"
+              disabled={projectFiles.windowCloseSaving}
+              onClick={() => void projectFiles.resolveWindowClosePrompt("cancel")}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={projectFiles.windowCloseSaving}
+              onClick={() => void projectFiles.resolveWindowClosePrompt("discard")}
+            >
+              {t("newProject.doNotSave")}
+            </Button>
+            <Button
+              disabled={projectFiles.windowCloseSaving}
+              onClick={() => void projectFiles.resolveWindowClosePrompt("save")}
             >
               {t("common.save")}
             </Button>
@@ -149,31 +169,40 @@ export function ProjectFileDialogs({ projectFiles }: ProjectFileDialogsProps) {
         </DialogContent>
       </Dialog>
       <Dialog
-        open={projectFiles.arcgisImportWarnings !== null}
+        open={projectFiles.arcgisMapPrompt !== null}
         onOpenChange={(open: boolean) => {
-          if (!open) projectFiles.setArcgisImportWarnings(null);
+          if (!open) projectFiles.settleArcgisMapPrompt(null);
         }}
       >
         <DialogContent className="max-w-lg">
           <DialogHeader>
-            <DialogTitle>{t("toolbar.item.arcgisImportComplete")}</DialogTitle>
+            <DialogTitle>{t("toolbar.item.arcgisChooseMapTitle")}</DialogTitle>
             <DialogDescription>
-              {t("toolbar.item.arcgisImportWarnings", {
-                count: projectFiles.arcgisImportWarnings?.length ?? 0,
+              {t("toolbar.item.arcgisChooseMapDescription", {
+                fileName: projectFiles.arcgisMapPrompt?.fileName ?? "",
               })}
             </DialogDescription>
           </DialogHeader>
-          <ImportWarningList
-            warnings={projectFiles.arcgisImportWarnings ?? []}
-            describe={describeArcgisWarning}
-          />
+          <div className="flex max-h-72 flex-col gap-2 overflow-y-auto">
+            {projectFiles.arcgisMapPrompt?.maps.map((map) => (
+              <Button
+                key={map.index}
+                variant="outline"
+                className="justify-start"
+                onClick={() => projectFiles.settleArcgisMapPrompt(map.index)}
+              >
+                {map.name || t("toolbar.item.arcgisUnnamedMap", { number: map.index + 1 })}
+              </Button>
+            ))}
+          </div>
           <div className="flex justify-end">
-            <Button onClick={() => projectFiles.setArcgisImportWarnings(null)}>
-              {t("common.ok")}
+            <Button variant="outline" onClick={() => projectFiles.settleArcgisMapPrompt(null)}>
+              {t("common.cancel")}
             </Button>
           </div>
         </DialogContent>
       </Dialog>
+      <ArcgisImportReportDialog report={projectFiles.arcgisImportReport} />
       <Dialog
         open={projectFiles.actionError !== null}
         onOpenChange={(open: boolean) => {
@@ -199,27 +228,46 @@ export function ProjectFileDialogs({ projectFiles }: ProjectFileDialogsProps) {
           projectFiles.openProjectFromShareUrl(rawUrl, { authToken: token, asCopy: true })
         }
       />
+      <QgisImportReportDialog projectFiles={projectFiles} />
       <Dialog
-        open={projectFiles.qgisImportWarnings !== null}
+        open={projectFiles.layerStyleImportResult !== null}
         onOpenChange={(open: boolean) => {
-          if (!open) projectFiles.setQgisImportWarnings(null);
+          if (!open) projectFiles.setLayerStyleImportResult(null);
         }}
       >
         <DialogContent className="max-w-lg">
           <DialogHeader>
-            <DialogTitle>{t("toolbar.item.qgisImportComplete")}</DialogTitle>
+            <DialogTitle>{t("toolbar.item.layerStylesImported")}</DialogTitle>
             <DialogDescription>
-              {t("toolbar.item.qgisImportWarnings", {
-                count: projectFiles.qgisImportWarnings?.length ?? 0,
+              {t("toolbar.item.layerStylesImportedSummary", {
+                count: projectFiles.layerStyleImportResult?.restyled.length ?? 0,
+                file: projectFiles.layerStyleImportResult?.fileName ?? "",
               })}
             </DialogDescription>
           </DialogHeader>
-          <ImportWarningList
-            warnings={projectFiles.qgisImportWarnings ?? []}
-            describe={describeQgisWarning}
-          />
+          {(projectFiles.layerStyleImportResult?.restyled.length ?? 0) > 0 && (
+            <ul className="max-h-40 list-disc space-y-1 overflow-y-auto ps-5 text-sm">
+              {projectFiles.layerStyleImportResult?.restyled.map((name, index) => (
+                <li key={`${index}-${name}`}>{name}</li>
+              ))}
+            </ul>
+          )}
+          {(projectFiles.layerStyleImportResult?.unused.length ?? 0) > 0 && (
+            <div className="space-y-1">
+              <p className="text-sm text-muted-foreground">
+                {t("toolbar.item.layerStylesUnused", {
+                  count: projectFiles.layerStyleImportResult?.unused.length ?? 0,
+                })}
+              </p>
+              <ul className="max-h-32 list-disc space-y-1 overflow-y-auto ps-5 text-sm text-muted-foreground">
+                {projectFiles.layerStyleImportResult?.unused.map((name) => (
+                  <li key={name}>{name}</li>
+                ))}
+              </ul>
+            </div>
+          )}
           <div className="flex justify-end">
-            <Button onClick={() => projectFiles.setQgisImportWarnings(null)}>
+            <Button onClick={() => projectFiles.setLayerStyleImportResult(null)}>
               {t("common.ok")}
             </Button>
           </div>
@@ -262,6 +310,10 @@ export function ProjectFileDialogs({ projectFiles }: ProjectFileDialogsProps) {
           </form>
         </DialogContent>
       </Dialog>
+      <RemoteSignInDialog
+        prompt={projectFiles.remoteSignInPrompt}
+        onSettle={projectFiles.settleRemoteSignInPrompt}
+      />
       <Dialog
         open={projectFiles.credentialStripPrompt !== null}
         onOpenChange={(open: boolean) => {
@@ -296,67 +348,19 @@ export function ProjectFileDialogs({ projectFiles }: ProjectFileDialogsProps) {
           </div>
         </DialogContent>
       </Dialog>
-      <Dialog
-        open={projectFiles.embedVectorDataPrompt !== null}
-        onOpenChange={(open: boolean) => {
-          if (!open) projectFiles.resolveEmbedVectorDataPrompt("cancel");
-        }}
-      >
-        <DialogContent className="max-w-lg">
-          <DialogHeader>
-            <DialogTitle>{t("toolbar.item.embedVectorTitle")}</DialogTitle>
-            <DialogDescription>
-              {t(
-                projectFiles.embedVectorDataPrompt?.hasGeometryEdits
-                  ? "toolbar.item.embedEditedGeometryDesc"
-                  : projectFiles.embedVectorDataPrompt?.allowFileReferences
-                    ? "toolbar.item.embedVectorDescDesktop"
-                    : projectFiles.embedVectorDataPrompt?.desktop
-                      ? "toolbar.item.embedVectorDescMas"
-                      : "toolbar.item.embedVectorDesc",
-                {
-                  count: projectFiles.embedVectorDataPrompt?.count ?? 0,
-                  size: formatByteSize(projectFiles.embedVectorDataPrompt?.bytes ?? 0),
-                },
-              )}
-            </DialogDescription>
-          </DialogHeader>
-          {(projectFiles.embedVectorDataPrompt?.bytes ?? 0) >= LARGE_EMBED_WARNING_BYTES ? (
-            <p
-              role="alert"
-              className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-700 dark:text-amber-300"
-            >
-              {t("toolbar.item.embedVectorLargeWarning", {
-                size: formatByteSize(projectFiles.embedVectorDataPrompt?.bytes ?? 0),
-              })}
-            </p>
-          ) : null}
-          <div className="flex justify-end gap-2">
-            <Button
-              variant="outline"
-              onClick={() => projectFiles.resolveEmbedVectorDataPrompt("cancel")}
-            >
-              {t("common.cancel")}
-            </Button>
-            {projectFiles.embedVectorDataPrompt?.allowFileReferences ||
-            !projectFiles.embedVectorDataPrompt?.desktop ? (
-              <Button
-                variant="outline"
-                onClick={() => projectFiles.resolveEmbedVectorDataPrompt("noembed")}
-              >
-                {t(
-                  projectFiles.embedVectorDataPrompt?.desktop
-                    ? "toolbar.item.embedVectorReferenceButton"
-                    : "toolbar.item.embedVectorSkipButton",
-                )}
-              </Button>
-            ) : null}
-            <Button onClick={() => projectFiles.resolveEmbedVectorDataPrompt("embed")}>
-              {t("toolbar.item.embedVectorEmbedButton")}
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
+      <EmbedVectorDataDialog
+        prompt={projectFiles.embedVectorDataPrompt}
+        exportingEditedCopiesZip={projectFiles.exportingEditedCopiesZip}
+        onResolve={projectFiles.resolveEmbedVectorDataPrompt}
+        onExportEditedCopiesZip={projectFiles.handleExportEditedCopiesZip}
+      />
+      <SaveLayerEditsDialog
+        open={projectFiles.saveLayerEditsDialogOpen}
+        onOpenChange={projectFiles.setSaveLayerEditsDialogOpen}
+        onSaveSelected={projectFiles.handleSaveSelectedLayerEdits}
+        onExportGeojsonZip={projectFiles.handleExportGeojsonZip}
+        onSaveCopiesToFolder={projectFiles.handleSaveLayerCopiesToFolder}
+      />
       <SaveTemplateDialog
         open={projectFiles.saveTemplateDialogOpen}
         onOpenChange={projectFiles.setSaveTemplateDialogOpen}
@@ -389,7 +393,8 @@ function SharedProjectVersionsDialog({
 }: {
   target: RemoteSharedProjectTarget | null;
   onClose: () => void;
-  onOpenVersion: (rawUrl: string, token: string) => Promise<void>;
+  /** Resolves false when nothing was loaded (the user kept pending attribute drafts). */
+  onOpenVersion: (rawUrl: string, token: string) => Promise<boolean | void>;
 }) {
   const { t } = useTranslation();
   const [versions, setVersions] = useState<SharedProjectVersion[]>([]);
@@ -479,7 +484,9 @@ function SharedProjectVersionsDialog({
                     if (!target) return;
                     void resolveShareRequestToken(target.token, target.baseUrl)
                       .then((token) => onOpenVersion(version.rawUrl, token))
-                      .then(handleClose)
+                      .then((loaded) => {
+                        if (loaded !== false) handleClose();
+                      })
                       .catch((caught) => setError(historyErrorMessage(caught, t)));
                   }}
                 >
@@ -502,28 +509,4 @@ function SharedProjectVersionsDialog({
       </DialogContent>
     </Dialog>
   );
-}
-
-/**
- * Formats a byte count as a short, human-readable size (e.g. "3.4 MB") for the
- * embed-data prompt's size warning.
- *
- * @param bytes - The size in bytes.
- * @returns A localized-ish size string with one decimal for MB and above.
- */
-function formatByteSize(bytes: number): string {
-  // One decimal, with the user's locale decimal separator (e.g. "3,4 MB").
-  const oneDecimal = (value: number) =>
-    value.toLocaleString(undefined, {
-      minimumFractionDigits: 1,
-      maximumFractionDigits: 1,
-    });
-  if (bytes < 1024) return `${bytes} B`;
-  const kb = bytes / 1024;
-  // < 1023.5 so a value that rounds up to 1024 prints "1.0 MB", not "1024 KB".
-  if (kb < 1023.5) return `${Math.round(kb).toLocaleString()} KB`;
-  const mb = kb / 1024;
-  if (mb < 1024) return `${oneDecimal(mb)} MB`;
-  const gb = mb / 1024;
-  return `${oneDecimal(gb)} GB`;
 }

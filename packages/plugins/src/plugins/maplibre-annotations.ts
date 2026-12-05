@@ -1,3 +1,5 @@
+import { builtInPluginProperties } from "../builtin-plugin-metadata";
+import { updateGeoJsonSourceData } from "@geolibre/map/geojson-source-data";
 import { DEFAULT_LAYER_STYLE, type GeoLibreLayer, useAppStore } from "@geolibre/core";
 import type { Feature, FeatureCollection, Position } from "geojson";
 // A value (not type-only) namespace import: main added runtime use of
@@ -6,7 +8,7 @@ import * as maplibregl from "maplibre-gl";
 import type { GeoLibreAppAPI, GeoLibreMapControlPosition, GeoLibrePlugin } from "../types";
 import { ANNOTATIONS_PLUGIN_ID } from "../plugin-ids";
 import { type AnnotationMarker, createAnnotationMarker } from "./annotation-marker";
-import { getStyleMap } from "./style-map";
+import { getControlMap } from "./style-map";
 
 /**
  * Annotation layer plugin: lightweight cartographic decoration (free text,
@@ -45,6 +47,17 @@ const ELLIPSE_SEGMENTS = 72;
 // time so the head matches the shaft at the zoom it was drawn.
 const ARROWHEAD_LENGTH_PX = 16;
 const ARROWHEAD_HALF_WIDTH_PX = 8;
+/** Sentinel threshold below which a projected point is treated as off-screen (e.g. Cesium horizon occlusion). */
+const OFF_SCREEN_THRESHOLD_PX = -1e5;
+
+function isValidProjectedPoint(point: { x: number; y: number }): boolean {
+  return (
+    Number.isFinite(point.x) &&
+    Number.isFinite(point.y) &&
+    point.x > OFF_SCREEN_THRESHOLD_PX &&
+    point.y > OFF_SCREEN_THRESHOLD_PX
+  );
+}
 
 type AnnotationTool =
   | "text"
@@ -85,14 +98,12 @@ let finishTextInput: ((save: boolean) => void) | null = null;
 export { ANNOTATIONS_PLUGIN_ID };
 
 export const maplibreAnnotationsPlugin: GeoLibrePlugin = {
-  id: ANNOTATIONS_PLUGIN_ID,
-  name: "Annotations",
-  version: "0.1.0",
-  // Elements live in a store GeoJSON layer both 2D engines draw; the draw
-  // preview and the pin/sticky/image markers go through the style API and
-  // `project`, which mapbox-gl shares (see annotation-marker.ts for the one
-  // MapLibre-specific class this avoids).
-  engines: ["maplibre", "mapbox"],
+  ...builtInPluginProperties("maplibre-gl-annotations"),
+
+  // Elements live in a store GeoJSON layer every engine draws; the draw
+  // preview and the pin/sticky/image markers go through the control map facade
+  // (`getControlMap`) and `project` (see annotation-marker.ts).
+
   activate: (app: GeoLibreAppAPI) => {
     appApi = app;
     pluginActive = true;
@@ -106,7 +117,7 @@ export const maplibreAnnotationsPlugin: GeoLibrePlugin = {
       return false;
     }
 
-    const map = getStyleMap(app);
+    const map = getControlMap(app);
     if (map) bindMap(map);
     rediscoverAnnotationLayer();
 
@@ -202,7 +213,7 @@ const WIDTH_VALUES = [2, 3, 5] as const;
  * User-facing strings the toolbar cannot translate itself. Defaults are
  * English; the desktop shell pushes translated values via
  * {@link setAnnotationLabels}, mirroring the other framework-agnostic plugins
- * (e.g. {@link setBasemapControlLabels}) since this package has no direct
+ * (e.g. `setBasemapControlLabels`) since this package has no direct
  * access to react-i18next.
  */
 export interface AnnotationLabels {
@@ -224,13 +235,24 @@ export interface AnnotationLabels {
   moveToLayer: string;
   textPlaceholder: string;
   pinTitlePrompt: string;
+  /** Title label for the sticky-note and placed-image editors. */
+  titlePrompt: string;
   pinDescPrompt: string;
+  pinDescPlaceholder: string;
   stickyNotePrompt: string;
+  stickyNotePlaceholder: string;
   imageUrlPrompt: string;
   cancel: string;
   saveElement: string;
   atPoint: string;
   pinnedToExtent: string;
+  /** Label of the color picker in the element editor. */
+  editorColor: string;
+  /** Empty state of the Elements panel. */
+  noElements: string;
+  moveUp: string;
+  moveDown: string;
+  deleteElement: string;
 }
 
 let labels: AnnotationLabels = {
@@ -260,13 +282,21 @@ let labels: AnnotationLabels = {
   moveToLayer: "Move to layer",
   textPlaceholder: "Type label, Enter to place",
   pinTitlePrompt: "Pin title:",
+  titlePrompt: "Title",
   pinDescPrompt: "Pin description (optional):",
+  pinDescPlaceholder: "Optional description…",
   stickyNotePrompt: "Sticky note text:",
+  stickyNotePlaceholder: "Type note details…",
   imageUrlPrompt: "Image URL or Data URI:",
   cancel: "Cancel",
   saveElement: "Save Element",
   atPoint: "At Point",
   pinnedToExtent: "Pinned to Extent",
+  editorColor: "Color",
+  noElements: "No map elements yet.",
+  moveUp: "Move Up",
+  moveDown: "Move Down",
+  deleteElement: "Delete",
 };
 
 /**
@@ -495,8 +525,14 @@ function setActiveTool(tool: AnnotationTool | null): void {
 let activePopupContainer: HTMLElement | null = null;
 let activePopupAnnotationId: string | null = null;
 let activePopupLngLat: maplibregl.LngLat | null = null;
+let activePopupMap: maplibregl.Map | null = null;
 
 function closeElementPopup(): void {
+  if (activePopupMap) {
+    activePopupMap.off("move", repositionElementPopup);
+    activePopupMap.off("render", repositionElementPopup);
+    activePopupMap = null;
+  }
   if (activePopupContainer) {
     activePopupContainer.remove();
     activePopupContainer = null;
@@ -508,27 +544,40 @@ function closeElementPopup(): void {
 function computePopupPosition(
   map: maplibregl.Map,
   lngLat: maplibregl.LngLat,
-): { left: number; top: number } {
+): { left: number; top: number } | null {
   const point = map.project(lngLat);
-  const canvasRect = map.getCanvasContainer().getBoundingClientRect();
+  if (!isValidProjectedPoint(point)) return null;
+
+  const container = map.getCanvasContainer();
+  const canvasRect = container.getBoundingClientRect();
+  const width = container.clientWidth || canvasRect.width;
+  const height = container.clientHeight || canvasRect.height;
+
+  if (width > 0 && (point.x < 0 || point.x > width)) return null;
+  if (height > 0 && (point.y < 0 || point.y > height)) return null;
 
   const boxWidth = 200;
   let left = point.x - boxWidth / 2;
   let top = point.y + 12;
 
   if (left < 10) left = 10;
-  if (left + boxWidth > canvasRect.width - 10) left = canvasRect.width - boxWidth - 10;
-  if (top + 180 > canvasRect.height - 10) top = Math.max(10, point.y - 190);
+  if (width > 0 && left + boxWidth > width - 10) left = Math.max(10, width - boxWidth - 10);
+  if (height > 0 && top + 180 > height - 10) top = Math.max(10, point.y - 190);
 
   return { left, top };
 }
 
 function repositionElementPopup(): void {
-  if (!boundMap || !activePopupContainer || !activePopupLngLat) return;
-  const { left, top } = computePopupPosition(boundMap, activePopupLngLat);
-
-  activePopupContainer.style.left = `${left}px`;
-  activePopupContainer.style.top = `${top}px`;
+  const map = activePopupMap ?? boundMap;
+  if (!map || !activePopupContainer || !activePopupLngLat) return;
+  const pos = computePopupPosition(map, activePopupLngLat);
+  if (!pos) {
+    activePopupContainer.style.display = "none";
+    return;
+  }
+  activePopupContainer.style.display = "";
+  activePopupContainer.style.left = `${pos.left}px`;
+  activePopupContainer.style.top = `${pos.top}px`;
 }
 
 function showElementPopup(map: maplibregl.Map, lngLat: maplibregl.LngLat, feature: Feature): void {
@@ -542,26 +591,24 @@ function showElementPopup(map: maplibregl.Map, lngLat: maplibregl.LngLat, featur
   const description = props.description ? String(props.description) : "";
   const imageUrl = props.imageUrl ? String(props.imageUrl) : "";
 
-  const { left, top } = computePopupPosition(map, lngLat);
+  const pos = computePopupPosition(map, lngLat);
 
   const container = document.createElement("div");
   container.className = "geolibre-element-popup-card";
   container.style.cssText = `
     position: absolute;
-    left: ${left}px;
-    top: ${top}px;
+    left: ${pos ? pos.left : 0}px;
+    top: ${pos ? pos.top : 0}px;
     width: 200px;
-    background: var(--geolibre-bg, #ffffff);
-    color: var(--geolibre-fg, #111827);
-    border: 1px solid var(--geolibre-border, #e5e7eb);
-    border-radius: 8px;
-    box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.15), 0 4px 6px -4px rgba(0, 0, 0, 0.1);
     padding: 10px;
     z-index: 60;
-    font-family: system-ui, -apple-system, sans-serif;
+    font-family: var(--font-sans);
     font-size: 12px;
     box-sizing: border-box;
   `;
+  if (!pos) {
+    container.style.display = "none";
+  }
 
   const stopProp = (e: Event) => e.stopPropagation();
   container.addEventListener("mousedown", stopProp);
@@ -624,6 +671,9 @@ function showElementPopup(map: maplibregl.Map, lngLat: maplibregl.LngLat, featur
 
   map.getCanvasContainer().appendChild(container);
   activePopupContainer = container;
+  activePopupMap = map;
+  map.on("move", repositionElementPopup);
+  map.on("render", repositionElementPopup);
 }
 
 const activeImageMarkers = new Map<string, AnnotationMarker>();
@@ -966,9 +1016,9 @@ function syncPlacedImageMarkers(): void {
         showElementPopup(map, new maplibregl.LngLat(coords[0], coords[1]), f);
       };
 
-      const marker = createAnnotationMarker(map, { element: container }).setLngLat(
-        coords as [number, number],
-      );
+      const marker = createAnnotationMarker(map, {
+        element: container,
+      }).setLngLat(coords as [number, number]);
 
       activeImageMarkers.set(id, marker);
     } else {
@@ -1027,7 +1077,6 @@ function bindMap(map: maplibregl.Map): void {
   map.on("mousedown", handleMouseDown);
   map.on("mousemove", handleMouseMove);
   map.on("mouseup", handleMouseUp);
-  map.on("move", repositionElementPopup);
   window.addEventListener("mouseup", handleWindowMouseUp);
   map.getCanvas().addEventListener("keydown", handleKeyDown, { capture: true });
   elementMarkerUnsub = useAppStore.subscribe((state, previous) => {
@@ -1058,7 +1107,6 @@ function unbindMap(): void {
   map.off("mousedown", handleMouseDown);
   map.off("mousemove", handleMouseMove);
   map.off("mouseup", handleMouseUp);
-  map.off("move", repositionElementPopup);
   window.removeEventListener("mouseup", handleWindowMouseUp);
   const canvas = liveCanvas(map);
   canvas?.removeEventListener("keydown", handleKeyDown, {
@@ -1152,14 +1200,9 @@ function openElementDialog(
     left: ${left}px;
     top: ${top}px;
     width: ${boxWidth}px;
-    background: var(--geolibre-bg, #ffffff);
-    color: var(--geolibre-fg, #111827);
-    border: 1px solid var(--geolibre-border, #e5e7eb);
-    border-radius: 8px;
-    box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.15), 0 4px 6px -4px rgba(0, 0, 0, 0.1);
     padding: 12px;
     z-index: 50;
-    font-family: system-ui, -apple-system, sans-serif;
+    font-family: var(--font-sans);
     font-size: 13px;
   `;
 
@@ -1190,7 +1233,7 @@ function openElementDialog(
   const titleLabel = document.createElement("label");
   titleLabel.style.cssText =
     "display: block; font-size: 11px; font-weight: 500; margin-bottom: 3px; color: var(--geolibre-fg-muted, #6b7280);";
-  titleLabel.textContent = type === "pin" ? labels.pinTitlePrompt : "Title";
+  titleLabel.textContent = type === "pin" ? labels.pinTitlePrompt : labels.titlePrompt;
   container.appendChild(titleLabel);
 
   const titleInput = document.createElement("input");
@@ -1214,7 +1257,7 @@ function openElementDialog(
       btn.dataset.mode = mode;
       btn.style.cssText = `flex: 1; padding: 5px 0; border-radius: 6px; border: 1px solid var(--geolibre-border, #d1d5db); font-size: 11px; cursor: pointer; transition: background 0.15s; ${
         mode === "point"
-          ? "background: var(--geolibre-primary, #3b82f6); color: #fff; border-color: var(--geolibre-primary, #3b82f6);"
+          ? "background: var(--geolibre-primary); color: hsl(var(--primary-foreground)); border-color: var(--geolibre-primary);"
           : "background: transparent; color: inherit;"
       }`;
       btn.onclick = (e) => {
@@ -1223,13 +1266,13 @@ function openElementDialog(
         for (const child of modeRow.children) {
           const el = child as HTMLButtonElement;
           if (el.dataset.mode === mode) {
-            el.style.background = "var(--geolibre-primary, #3b82f6)";
-            el.style.color = "#fff";
-            el.style.borderColor = "var(--geolibre-primary, #3b82f6)";
+            el.style.background = "var(--geolibre-primary)";
+            el.style.color = "hsl(var(--primary-foreground))";
+            el.style.borderColor = "var(--geolibre-primary)";
           } else {
             el.style.background = "transparent";
             el.style.color = "inherit";
-            el.style.borderColor = "var(--geolibre-border, #d1d5db)";
+            el.style.borderColor = "var(--geolibre-border)";
           }
         }
       };
@@ -1263,7 +1306,8 @@ function openElementDialog(
 
     descInput = document.createElement("textarea");
     descInput.rows = 3;
-    descInput.placeholder = type === "pin" ? "Optional description..." : "Type note details...";
+    descInput.placeholder =
+      type === "pin" ? labels.pinDescPlaceholder : labels.stickyNotePlaceholder;
     descInput.style.cssText =
       "width: 100%; box-sizing: border-box; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--geolibre-border, #d1d5db); background: var(--geolibre-bg-subtle, #f9fafb); color: inherit; font-size: 12px; resize: vertical; margin-bottom: 8px;";
     container.appendChild(descInput);
@@ -1276,7 +1320,7 @@ function openElementDialog(
   const colorLabel = document.createElement("span");
   colorLabel.style.cssText =
     "font-size: 11px; font-weight: 500; color: var(--geolibre-fg-muted, #6b7280);";
-  colorLabel.textContent = "Color";
+  colorLabel.textContent = labels.editorColor;
   colorRow.appendChild(colorLabel);
 
   const colorInput = document.createElement("input");
@@ -1308,7 +1352,7 @@ function openElementDialog(
   saveBtn.type = "button";
   saveBtn.textContent = labels.saveElement;
   saveBtn.style.cssText =
-    "padding: 5px 10px; border-radius: 6px; border: none; background: var(--geolibre-primary, #3b82f6); color: #ffffff; font-size: 12px; font-weight: 500; cursor: pointer;";
+    "padding: 5px 10px; border-radius: 6px; border: none; background: var(--geolibre-primary); color: hsl(var(--primary-foreground)); font-size: 12px; font-weight: 500; cursor: pointer;";
   saveBtn.onclick = (e) => {
     e.stopPropagation();
     const enteredTitle = titleInput.value.trim();
@@ -1320,7 +1364,7 @@ function openElementDialog(
 
     if (type === "placed_image" && !description) {
       if (descInput) {
-        descInput.style.borderColor = "var(--geolibre-error, #ef4444)";
+        descInput.style.borderColor = "hsl(var(--destructive))";
         descInput.focus();
       }
       return;
@@ -1516,6 +1560,7 @@ function movedEnoughForFreehand(map: maplibregl.Map, lngLat: maplibregl.LngLat):
   if (!last) return true;
   const a = map.project(lngLat);
   const b = map.project({ lng: last[0], lat: last[1] });
+  if (!isValidProjectedPoint(a) || !isValidProjectedPoint(b)) return false;
   return Math.hypot(a.x - b.x, a.y - b.y) >= FREEHAND_MIN_PIXELS;
 }
 
@@ -1760,6 +1805,20 @@ function textFeature(lngLat: maplibregl.LngLat, text: string): Feature {
   };
 }
 
+type GlobePickableMap = maplibregl.Map & {
+  pickLngLat?: (point: { x: number; y: number }) => [number, number] | null;
+};
+
+function unprojectChecked(map: maplibregl.Map, x: number, y: number): Position | null {
+  const pickLngLat = (map as GlobePickableMap).pickLngLat;
+  if (typeof pickLngLat === "function") {
+    const picked = pickLngLat.call(map, { x, y });
+    return picked && Number.isFinite(picked[0]) && Number.isFinite(picked[1]) ? picked : null;
+  }
+  const pos = toPos(map.unproject([x, y]));
+  return Number.isFinite(pos[0]) && Number.isFinite(pos[1]) ? pos : null;
+}
+
 /**
  * Build the two features of an arrow: the shaft (a line) and a filled triangle
  * arrowhead at the end. The head is sized in screen pixels at the current zoom
@@ -1767,17 +1826,18 @@ function textFeature(lngLat: maplibregl.LngLat, text: string): Feature {
  * array for a zero-length arrow. Used for both the live preview and the
  * committed arrow; the caller stamps a shared `annotationId` (see buildArrow).
  */
-function arrowFeatures(
+export function arrowFeatures(
   map: maplibregl.Map,
   start: maplibregl.LngLat,
   end: maplibregl.LngLat,
 ): Feature[] {
   const startPx = map.project(start);
   const endPx = map.project(end);
+  if (!isValidProjectedPoint(startPx) || !isValidProjectedPoint(endPx)) return [];
   const dx = endPx.x - startPx.x;
   const dy = endPx.y - startPx.y;
   const length = Math.hypot(dx, dy);
-  if (length < 2) return [];
+  if (!Number.isFinite(length) || length < 2) return [];
 
   const shaft = lineFeature([toPos(start), toPos(end)]);
 
@@ -1794,8 +1854,11 @@ function arrowFeatures(
   const baseY = endPx.y - uy * headLength;
 
   const tip = toPos(end);
-  const left = toPos(map.unproject([baseX + px * headHalfWidth, baseY + py * headHalfWidth]));
-  const right = toPos(map.unproject([baseX - px * headHalfWidth, baseY - py * headHalfWidth]));
+  const left = unprojectChecked(map, baseX + px * headHalfWidth, baseY + py * headHalfWidth);
+  const right = unprojectChecked(map, baseX - px * headHalfWidth, baseY - py * headHalfWidth);
+  if (!left || !right) {
+    return [shaft];
+  }
   const head: Feature = {
     type: "Feature",
     geometry: {
@@ -1917,7 +1980,7 @@ function setPreview(map: maplibregl.Map, data: FeatureCollection): void {
     // The preview paint is data-driven (below), so the regenerated features —
     // which carry the current color/width — update the appearance on their own;
     // no per-property repaint is needed when color/width changes mid-draw.
-    existing.setData(data);
+    updateGeoJsonSourceData(existing, data);
     return;
   }
   map.addSource(PREVIEW_SOURCE_ID, { type: "geojson", data });
@@ -2147,7 +2210,7 @@ export function renderElementsPanel(container: HTMLElement): () => void {
   container.innerHTML = "";
   container.className = "geolibre-elements-panel";
   container.style.cssText =
-    "--geolibre-bg:hsl(var(--card)); --geolibre-bg-subtle:hsl(var(--accent)); --geolibre-fg:hsl(var(--foreground)); --geolibre-fg-muted:hsl(var(--muted-foreground)); --geolibre-border:hsl(var(--border)); padding: 12px; font-family: system-ui, -apple-system, sans-serif; font-size: 13px; color: var(--geolibre-fg, #1f2937); height: 100%; box-sizing: border-box; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;";
+    "padding: 12px; font-family: var(--font-sans); font-size: 13px; color: var(--geolibre-fg); height: 100%; box-sizing: border-box; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;";
 
   let editingId: string | null = null;
 
@@ -2258,8 +2321,8 @@ export function renderElementsPanel(container: HTMLElement): () => void {
 
     if (elements.length === 0) {
       const empty = document.createElement("div");
-      empty.style.cssText = "color: #9ca3af; text-align: center; padding: 24px 0;";
-      empty.textContent = "No map elements yet.";
+      empty.style.cssText = "color: var(--geolibre-fg-muted); text-align: center; padding: 24px 0;";
+      empty.textContent = labels.noElements;
       container.appendChild(empty);
       return;
     }
@@ -2319,7 +2382,7 @@ export function renderElementsPanel(container: HTMLElement): () => void {
         width.title = labels.width;
         for (const field of [input, description, width]) {
           field.style.cssText =
-            "width:100%; box-sizing:border-box; font-size:12px; padding:4px; border:1px solid #3b82f6; border-radius:3px;";
+            "width:100%; box-sizing:border-box; font-size:12px; padding:4px; border:1px solid hsl(var(--border)); border-radius:3px;";
         }
         const commit = () => {
           const val = input.value.trim();
@@ -2360,7 +2423,7 @@ export function renderElementsPanel(container: HTMLElement): () => void {
         save.type = "button";
         save.textContent = labels.saveElement;
         save.style.cssText =
-          "border: none; background: none; cursor: pointer; color: #2563eb; padding: 2px;";
+          "border: none; background: none; cursor: pointer; color: hsl(var(--primary)); padding: 2px;";
         save.onclick = commit;
         titleContainer.appendChild(save);
         setTimeout(() => input.focus(), 10);
@@ -2412,7 +2475,7 @@ export function renderElementsPanel(container: HTMLElement): () => void {
 
       const up = document.createElement("button");
       up.innerHTML = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><polyline points="18 15 12 9 6 15"/></svg>`;
-      up.title = "Move Up";
+      up.title = labels.moveUp;
       up.style.cssText = actionButtonStyle;
       up.disabled = index === 0;
       up.addEventListener("click", (e) => {
@@ -2423,7 +2486,7 @@ export function renderElementsPanel(container: HTMLElement): () => void {
 
       const down = document.createElement("button");
       down.innerHTML = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>`;
-      down.title = "Move Down";
+      down.title = labels.moveDown;
       down.style.cssText = actionButtonStyle;
       down.disabled = index === elements.length - 1;
       down.addEventListener("click", (e) => {
@@ -2492,8 +2555,8 @@ export function renderElementsPanel(container: HTMLElement): () => void {
 
       const del = document.createElement("button");
       del.innerHTML = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`;
-      del.title = "Delete";
-      del.style.cssText = `${actionButtonStyle} color:#ef4444;`;
+      del.title = labels.deleteElement;
+      del.style.cssText = `${actionButtonStyle} color:hsl(var(--destructive));`;
       del.addEventListener("click", (e) => {
         e.stopPropagation();
         deleteElementById(el.id);

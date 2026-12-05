@@ -1,7 +1,8 @@
+export { canEditLayerGeometry, SKETCHES_SOURCE_KIND } from "../geo-editor-state";
+import { jsonEqual } from "./geo-editor-sketch-attributes";
+import { isInternalEditorProperty } from "./geo-editor-view-import";
 import {
   editorTrackingFieldNames,
-  isDuckDBQueryLayer,
-  SQL_QUERY_SOURCE_KIND,
   stampFeaturePropertiesEditorTracking,
   type EditorTrackingConfig,
   type GeoLibreLayer,
@@ -13,9 +14,6 @@ import type { Feature, FeatureCollection, Geometry, MultiLineString, Position } 
  * Geoman/MapLibre runtime imports in `maplibre-geo-editor.ts` so they can be
  * unit-tested under Node without a browser environment.
  */
-
-/** Metadata `sourceKind` marking the GeoEditor's own "Sketches" layer. */
-export const SKETCHES_SOURCE_KIND = "geoeditor-sketches";
 
 /**
  * Transient feature-key tag written into a feature's `properties` while it is
@@ -29,47 +27,6 @@ export const SKETCHES_SOURCE_KIND = "geoeditor-sketches";
  * this name must stay unusual enough that real data never uses it.
  */
 export const GEOMETRY_EDIT_FID_PROPERTY = "__geolibre_fid";
-
-/**
- * Whether a layer's geometry can be edited in place. Only geojson-mode vector
- * layers qualify ("vector-tiles" / DuckDB-tiles layers do not). DuckDB query
- * layers are excluded and must be materialized to an editable GeoJSON copy
- * first. Add-Vector-Layer geojson-mode layers ARE included: their features live
- * in a MapLibre GeoJSON source and are read back (via the caller's
- * `ensureLayerGeojsonFromSource`) before editing begins.
- *
- * @param layer The candidate layer, or undefined.
- * @returns True when the layer's geometry can be edited in place.
- */
-export function canEditLayerGeometry(layer: GeoLibreLayer | undefined): boolean {
-  if (!layer) return false;
-  if (layer.capabilities?.update === false) return false;
-  // Only geojson-mode vector layers; "vector-tiles" (DuckDB tiles) are excluded.
-  if (layer.type !== "geojson") return false;
-  if (isDuckDBQueryLayer(layer)) return false;
-  if (layer.metadata.sourceKind === SKETCHES_SOURCE_KIND) return false;
-  // A query result is derived, not writable: refresh re-runs the stored SQL
-  // and would overwrite any in-place edits. Load a copy into the editor (or
-  // export) to edit the features.
-  if (layer.metadata.sourceKind === SQL_QUERY_SOURCE_KIND) return false;
-
-  if (layer.metadata.externalNativeLayer === true) {
-    // Externally-rendered layers are only editable when they are Add-Vector-Layer
-    // geojson-mode layers, whose features live in a MapLibre GeoJSON source that
-    // can be read and written back. Require a usable source id (a non-empty
-    // string), otherwise there is nothing to hydrate from or write back to.
-    const sourceIds = layer.metadata.sourceIds;
-    return (
-      layer.metadata.sourceKind === "maplibre-gl-vector" &&
-      Array.isArray(sourceIds) &&
-      typeof sourceIds[0] === "string" &&
-      sourceIds[0].length > 0
-    );
-  }
-
-  // Plain in-memory geojson layers carry their features in `layer.geojson`.
-  return Array.isArray(layer.geojson?.features);
-}
 
 /** Allocator that hands out unique string ids, skipping ones already taken. */
 function makeIdAllocator(): { take: (preferred?: unknown) => string } {
@@ -105,10 +62,15 @@ function makeIdAllocator(): { take: (preferred?: unknown) => string } {
  */
 export function tagFeatureKeys(collection: FeatureCollection): FeatureCollection {
   const ids = makeIdAllocator();
+  // Explicit ids are claimed first, so an id-less feature's index fallback can
+  // never take an id a later feature really carries (#2932).
+  const explicitIds = collection.features.map((feature) =>
+    feature.id != null && feature.id !== "" ? ids.take(feature.id) : null,
+  );
   let warnedCollision = false;
   return {
     type: "FeatureCollection",
-    features: collection.features.map((feature) => {
+    features: collection.features.map((feature, index) => {
       // Warn once if real data already uses the reserved tag key: that value is
       // overwritten for the session and stripped on save, so the user would
       // otherwise silently lose it.
@@ -123,7 +85,14 @@ export function tagFeatureKeys(collection: FeatureCollection): FeatureCollection
             "property; it will be overwritten for the edit session and removed on save.",
         );
       }
-      const id = ids.take(feature.id);
+      // A feature without an id falls back to its array index, the same id the
+      // attribute table and Identify give it, so an Identify result can find
+      // its feature in the editor (#2932). The allocator still keeps it unique.
+      // Known limitation: when that index is another feature's explicit id,
+      // the app-wide `feature.id ?? index` scheme already gives both features
+      // the same id, so this one gets a fresh tag and an id-based lookup
+      // (findGeometryEditFeature) resolves to the explicit-id feature.
+      const id = explicitIds[index] ?? ids.take(index);
       return {
         ...feature,
         id,
@@ -134,6 +103,23 @@ export function tagFeatureKeys(collection: FeatureCollection): FeatureCollection
       };
     }),
   };
+}
+
+/**
+ * Find a feature in the editor's collection by the id the attribute table and
+ * Identify gave it, through the session's feature-key tag (#2932).
+ *
+ * @param collection The editor's current (tagged) features.
+ * @param featureId The feature's id in the attribute table's scheme.
+ * @returns The matching feature, or undefined when none carries that tag.
+ */
+export function findGeometryEditFeature(
+  collection: FeatureCollection,
+  featureId: string,
+): Feature | undefined {
+  return collection.features.find(
+    (feature) => feature.properties?.[GEOMETRY_EDIT_FID_PROPERTY] === featureId,
+  );
 }
 
 /** Prefix Geoman namespaces its own feature properties with. */
@@ -216,6 +202,34 @@ export function captureEditedProperties(
   return snapshot;
 }
 
+/** Each loaded feature's original `feature.id` value (type intact), keyed by feature tag. */
+export type EditedFeatureIds = ReadonlyMap<string, string | number>;
+
+/**
+ * Remember the original `feature.id` of each feature loaded into the editor.
+ *
+ * {@link tagFeatureKeys} hands Geoman string ids, so without this a session
+ * would turn a numeric id such as an ArcGIS object ID (`1`) into `"1"` on save,
+ * and anything that matches features by id against a pre-session copy (the
+ * ArcGIS edit baseline) would see every feature as changed.
+ *
+ * @param collection The collection from {@link tagFeatureKeys}.
+ * @param source The same collection before tagging, read positionally.
+ * @returns Original ids keyed by feature tag; features without an id are omitted.
+ */
+export function captureEditedFeatureIds(
+  collection: FeatureCollection,
+  source: FeatureCollection,
+): Map<string, string | number> {
+  const ids = new Map<string, string | number>();
+  collection.features.forEach((feature, index) => {
+    const tag = feature.properties?.[GEOMETRY_EDIT_FID_PROPERTY];
+    const id = source.features[index]?.id;
+    if (tag != null && id != null && id !== "") ids.set(String(tag), id);
+  });
+  return ids;
+}
+
 /**
  * Decimal places coordinates are compared at when deciding whether a feature's
  * geometry actually changed during an edit session (~0.1 mm at the equator).
@@ -292,6 +306,66 @@ export interface GeometryEditTrackingOptions {
   originalGeometries: ReadonlyMap<string, string>;
 }
 
+/**
+ * How a feature that was not loaded into the session came to exist: drawn from
+ * scratch, or copied from a loaded feature (Geoman's copy and split clone the
+ * source's attributes, edit tag included).
+ */
+export type NewEditedFeatureKind = "drawn" | "copied";
+
+/** Optional inputs to {@link reconcileEditedFeatures}. */
+export interface ReconcileEditedFeaturesOptions {
+  /** Public form fields whose editor values may replace the original attributes. */
+  editableFields?: ReadonlySet<string>;
+  /** Original ids from {@link captureEditedFeatureIds}, restored on loaded features. */
+  originalIds?: EditedFeatureIds;
+  /**
+   * Geometry baseline from {@link captureEditedGeometries}. When a tag appears
+   * more than once (a copy or split), the occurrence whose geometry still
+   * matches keeps the loaded feature's identity; without a match, the first does.
+   */
+  originalGeometries?: ReadonlyMap<string, string>;
+  /**
+   * Adjust the attributes of a feature the session created. Called after the
+   * editor keys are stripped and before editor tracking is stamped, so a data
+   * source can drop values that must not be duplicated (an ArcGIS object ID)
+   * or fill creation defaults.
+   */
+  prepareNewFeature?: (
+    properties: Record<string, unknown> | null,
+    kind: NewEditedFeatureKind,
+  ) => Record<string, unknown> | null;
+}
+
+/**
+ * For each tag carried by more than one feature, the index of the feature that
+ * keeps the loaded identity: the one whose geometry is unchanged (the original
+ * a copy was made from), otherwise the first.
+ */
+function identityHolders(
+  features: readonly Feature[],
+  originalGeometries?: ReadonlyMap<string, string>,
+): Map<string, number> {
+  const byTag = new Map<string, number[]>();
+  features.forEach((feature, index) => {
+    const tag = feature.properties?.[GEOMETRY_EDIT_FID_PROPERTY];
+    if (tag == null) return;
+    const list = byTag.get(String(tag));
+    if (list) list.push(index);
+    else byTag.set(String(tag), [index]);
+  });
+  const holders = new Map<string, number>();
+  for (const [tag, indices] of byTag) {
+    const baseline = originalGeometries?.get(tag);
+    const unchanged =
+      indices.length > 1 && baseline !== undefined
+        ? indices.find((index) => canonicalGeometryKey(features[index].geometry) === baseline)
+        : undefined;
+    holders.set(tag, unchanged ?? indices[0]);
+  }
+  return holders;
+}
+
 /** A copy of `properties` without Geoman's namespaced keys or the edit tag. */
 function withoutEditorProperties(rawProps: Record<string, unknown>): Record<string, unknown> {
   const properties: Record<string, unknown> = {};
@@ -316,36 +390,67 @@ function withoutEditorProperties(rawProps: Record<string, unknown>): Record<stri
  * so it keeps what it has minus the editor's own `__gm_*` bookkeeping, which
  * would otherwise show up as columns in the layer's attribute table.
  *
+ * A tag carried by several features means Geoman copied or split a loaded
+ * feature. Only one occurrence keeps the loaded identity (see
+ * `options.originalGeometries`); the others are new features that start from
+ * the source's attributes.
+ *
  * When `tracking` is supplied, the features the session actually changed are
- * stamped with editor tracking metadata: a feature with no snapshot was drawn
- * during the session ("create"), and one whose geometry differs from the
- * baseline was moved ("update"). Features that were merely loaded and saved
- * again are left exactly as they were, so opening a session and closing it
- * without touching anything does not rewrite the layer's edit history.
+ * stamped with editor tracking metadata: a feature with no snapshot, or a copy,
+ * was created during the session ("create"), and one whose geometry differs
+ * from the baseline was moved ("update"). Features that were merely loaded and
+ * saved again are left exactly as they were, so opening a session and closing
+ * it without touching anything does not rewrite the layer's edit history.
  *
  * @param collection The editor's current feature collection (tagged).
  * @param originalProperties Snapshot from {@link captureEditedProperties}.
  * @param tracking Editor tracking config and geometry baseline, when enabled.
+ * @param options Original ids, geometry baseline and a hook for new features.
  * @returns A new collection with unique stable ids and editor keys removed.
  */
 export function reconcileEditedFeatures(
   collection: FeatureCollection,
   originalProperties?: EditedFeatureProperties,
   tracking?: GeometryEditTrackingOptions,
+  options: ReconcileEditedFeaturesOptions = {},
 ): FeatureCollection {
   const ids = makeIdAllocator();
   // One timestamp for the whole save, so features changed in a single session
   // share an `edited_at` instead of differing by however long the map took.
   const timestamp = tracking?.timestamp ?? new Date().toISOString();
+  const holders = identityHolders(
+    collection.features,
+    options.originalGeometries ?? tracking?.originalGeometries,
+  );
+  const isHolder = (feature: Feature, index: number) => {
+    const tag = feature.properties?.[GEOMETRY_EDIT_FID_PROPERTY];
+    return tag != null && holders.get(String(tag)) === index;
+  };
+  // Identity holders claim their ids first, so a copy or a drawn feature that
+  // comes earlier in the editor's order can never take an id a loaded feature
+  // keeps.
+  const assigned: Array<string | number> = new Array(collection.features.length);
+  for (const pass of [true, false]) {
+    collection.features.forEach((feature, index) => {
+      if (isHolder(feature, index) !== pass) return;
+      const tag = feature.properties?.[GEOMETRY_EDIT_FID_PROPERTY];
+      const taken = ids.take(pass ? tag : undefined);
+      // The holder gets its original id back with its type intact; copies and
+      // drawn features get fresh string ids.
+      const original = pass ? options.originalIds?.get(String(tag)) : undefined;
+      assigned[index] = original !== undefined && String(original) === taken ? original : taken;
+    });
+  }
   return {
     type: "FeatureCollection",
-    features: collection.features.map((feature) => {
+    features: collection.features.map((feature, index) => {
       const rawProps = feature.properties;
       const tag = rawProps?.[GEOMETRY_EDIT_FID_PROPERTY];
       // Preserve null properties as null (GeoJSON allows it, and a feature drawn
       // during the session may have null).
       let properties: Record<string, unknown> | null;
       const restored = tag == null ? undefined : originalProperties?.get(String(tag));
+      const copied = restored !== undefined && holders.get(String(tag)) !== index;
       if (restored !== undefined) {
         properties = restored === null ? null : { ...restored };
       } else if (rawProps == null) {
@@ -353,13 +458,26 @@ export function reconcileEditedFeatures(
       } else {
         properties = withoutEditorProperties(rawProps);
       }
+      let attributesChanged = false;
+      if (restored !== undefined && options.editableFields && rawProps) {
+        for (const name of options.editableFields) {
+          if (!Object.hasOwn(rawProps, name)) continue;
+          const value = rawProps[name];
+          if (JSON.stringify(restored?.[name]) !== JSON.stringify(value)) attributesChanged = true;
+          properties = { ...properties, [name]: value };
+        }
+      }
+      if (options.prepareNewFeature && (restored === undefined || copied)) {
+        properties = options.prepareNewFeature(properties, copied ? "copied" : "drawn");
+      }
       if (tracking) {
-        const action = editTrackingAction(
-          tag == null ? undefined : String(tag),
-          restored !== undefined,
-          feature.geometry,
-          tracking.originalGeometries,
-        );
+        const action =
+          editTrackingAction(
+            tag == null ? undefined : String(tag),
+            restored !== undefined && !copied,
+            feature.geometry,
+            tracking.originalGeometries,
+          ) ?? (attributesChanged ? "update" : null);
         // A feature copied from a tracked one arrives carrying the original's
         // creation stamp — the session loads the layer's features with their
         // tracking columns. `"create"` is authoritative for exactly this reason,
@@ -372,8 +490,7 @@ export function reconcileEditedFeatures(
           });
         }
       }
-      const id = ids.take(tag);
-      return { ...feature, id, properties };
+      return { ...feature, id: assigned[index], properties };
     }),
   };
 }
@@ -457,7 +574,19 @@ export function applySyncedEditorTracking(
       }
 
       const carried = carryForwardTrackingFields(feature.properties, prior.properties, fields);
-      if (canonicalGeometryKey(feature.geometry) === canonicalGeometryKey(prior.geometry)) {
+      const publicProperties = (properties: Feature["properties"]) =>
+        Object.fromEntries(
+          Object.entries(properties ?? {}).filter(
+            ([name]) =>
+              !fields.includes(name) &&
+              !isInternalEditorProperty(name) &&
+              name !== GEOMETRY_EDIT_FID_PROPERTY,
+          ),
+        );
+      if (
+        canonicalGeometryKey(feature.geometry) === canonicalGeometryKey(prior.geometry) &&
+        jsonEqual(publicProperties(feature.properties), publicProperties(prior.properties))
+      ) {
         // Untouched: keep whatever it was already stamped with.
         return carried === feature.properties ? feature : { ...feature, properties: carried };
       }
@@ -631,4 +760,51 @@ export function removeMultiLineStringVertex(
     .map((part, index) => (index === partIndex ? part.filter((_, i) => i !== vertexIndex) : part))
     .filter((part) => part.length >= 2);
   return coordinates.length > 0 ? { ...geometry, coordinates } : null;
+}
+
+/** Web Mercator's latitude limit, past which a latitude has no Mercator y. */
+const MERCATOR_MAX_LATITUDE = 85.051129;
+
+/**
+ * The midpoint of one edge, where Geoman puts the edge's "add a vertex here"
+ * marker. MapLibre lays an edge out as a straight line in Web Mercator (on the
+ * globe too, where it bends that Mercator line onto the sphere), so the
+ * midpoint is taken there: the longitudes averaged and the latitude halfway
+ * along the Mercator y axis.
+ *
+ * Geoman itself averages the two ends' screen positions and unprojects that.
+ * It computes every marker once, at the camera of the moment, and never again
+ * on zoom or pan. On a globe, or for an end off screen or behind the globe,
+ * that screen midpoint lands far from the edge, so the markers were strewn
+ * over the map wherever an edit started zoomed out (#3382). This depends on
+ * the coordinates alone.
+ *
+ * MapLibre clamps a latitude beyond Mercator's limit to the limit, so an edge
+ * with one end past it is drawn to the clamped point and its midpoint is taken
+ * between the clamped ends. An edge with both ends past it (Antarctica's ring
+ * along -90) has no drawn length to sit on, so it takes the plain latitude
+ * average, which keeps the marker on the edge's own parallel.
+ *
+ * When both ends carry an elevation the midpoint gets their average, so a
+ * vertex inserted there keeps the edge's elevation profile.
+ *
+ * @param start - The edge's first vertex, `[lng, lat, elevation?]`.
+ * @param end - The edge's second vertex, `[lng, lat, elevation?]`.
+ * @returns The midpoint as `[lng, lat]`, or `[lng, lat, elevation]` when both
+ *   ends have an elevation.
+ */
+export function mercatorSegmentMidpoint(start: Position, end: Position): Position {
+  const lng = (start[0] + end[0]) / 2;
+  const elevation =
+    typeof start[2] === "number" && typeof end[2] === "number" ? [(start[2] + end[2]) / 2] : [];
+  const beyond = (lat: number) => Math.abs(lat) > MERCATOR_MAX_LATITUDE;
+  if (beyond(start[1]) && beyond(end[1])) {
+    return [lng, (start[1] + end[1]) / 2, ...elevation];
+  }
+  const toY = (lat: number) => {
+    const clamped = Math.max(-MERCATOR_MAX_LATITUDE, Math.min(MERCATOR_MAX_LATITUDE, lat));
+    return Math.log(Math.tan(Math.PI / 4 + (clamped * Math.PI) / 360));
+  };
+  const y = (toY(start[1]) + toY(end[1])) / 2;
+  return [lng, (Math.atan(Math.sinh(y)) * 180) / Math.PI, ...elevation];
 }

@@ -7,7 +7,7 @@
 // path in wms-geographic.ts; any other geographic EPSG code (e.g. EPSG:4269) is
 // warped here, in degrees.
 
-import { resolveEpsgProjection } from "./epsg-proj4";
+import { resolveEpsgProjection } from "@geolibre/map/epsg-proj4";
 import {
   describeWmsFailure,
   GEOGRAPHIC_WMS_CRS,
@@ -53,9 +53,10 @@ const projections = new Map<string, Promise<Projection | null>>();
 
 /**
  * The projection for an `EPSG:n` CRS, resolved offline from the bundled EPSG
- * tables (epsg-proj4.ts), or null when the code is unknown.
+ * tables (epsg-proj4.ts), or null when the code is unknown. WMS identify uses it
+ * too, so GetFeatureInfo goes out in the CRS the tiles are drawn in.
  */
-function resolveProjection(code: string): Promise<Projection | null> {
+export function resolveProjection(code: string): Promise<Projection | null> {
   let projection = projections.get(code);
   if (!projection) {
     projection = (async () => {
@@ -84,6 +85,23 @@ export async function canReprojectWmsCrs(code: string): Promise<boolean> {
   const upper = code.trim().toUpperCase();
   if (WEB_MERCATOR_CRS.has(upper) || GEOGRAPHIC_WMS_CRS.has(upper)) return true;
   return (await resolveProjection(upper)) !== null;
+}
+
+/**
+ * The codes among `codes` the desktop tile protocol can reproject. A code whose
+ * check fails counts as unsupported, so one odd CRS in a long inherited list
+ * never fails the whole probe.
+ *
+ * @param codes - The advertised CRS codes.
+ * @param check - The per-code check; tests pass a stub.
+ * @returns The supported codes, in their original order.
+ */
+export async function reprojectableWmsCodes(
+  codes: string[],
+  check: (code: string) => Promise<boolean> = canReprojectWmsCrs,
+): Promise<string[]> {
+  const supported = await Promise.all(codes.map((code) => check(code).catch(() => false)));
+  return codes.filter((_, index) => supported[index]);
 }
 
 /**

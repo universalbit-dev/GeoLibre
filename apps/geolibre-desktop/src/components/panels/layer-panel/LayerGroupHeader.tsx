@@ -1,4 +1,4 @@
-import { type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent } from "react";
+import { type MouseEvent as ReactMouseEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { useAppStore } from "@geolibre/core";
 import type { LayerGroup } from "@geolibre/core";
@@ -32,6 +32,7 @@ import {
 import { openAddData } from "../../layout/add-data/open-add-data";
 import type { ADD_DATA_DIALOG_SOURCES } from "./layer-panel-utils";
 import { LayerOpacitySlider } from "./LayerOpacitySlider";
+import { useCompactLayerList } from "./useCompactLayerList";
 import type { LayerRename } from "./useLayerRename";
 
 interface LayerGroupHeaderProps {
@@ -55,8 +56,6 @@ interface LayerGroupHeaderProps {
     | "commitGroupRename"
     | "cancelGroupRename"
   >;
-  onDragOver: (event: ReactDragEvent<HTMLDivElement>, groupId: string) => void;
-  onDrop: (event: ReactDragEvent<HTMLDivElement>, groupId: string) => void;
 }
 
 /** A group (folder) header row in the layer list, with its actions menu. */
@@ -69,8 +68,6 @@ export function LayerGroupHeader({
   moveTargets,
   addDataGroupSources,
   rename,
-  onDragOver,
-  onDrop,
 }: LayerGroupHeaderProps) {
   const { i18n, t } = useTranslation();
   const removeLayerGroup = useAppStore((s) => s.removeLayerGroup);
@@ -88,12 +85,20 @@ export function LayerGroupHeader({
     commitGroupRename,
     cancelGroupRename,
   } = rename;
+  const [compactLayerList] = useCompactLayerList();
   return (
     <div
       data-group-header=""
       data-testid="layer-group-header"
       data-group-name={group.name}
-      className={`w-full min-w-0 max-w-full rounded-md border p-2 transition-colors ${
+      data-group-id={group.id}
+      // Its level in the layer list's hierarchy; the expanded state is on
+      // the collapse toggle, which is where a listitem may carry it.
+      role="listitem"
+      aria-level={depth + 1}
+      className={`w-full min-w-0 max-w-full rounded-md border transition-colors ${
+        compactLayerList ? "px-2 py-0.5" : "p-2"
+      } ${
         isDropTarget
           ? "border-primary bg-primary/10"
           : "border-border bg-muted/30 hover:border-muted-foreground/40"
@@ -102,8 +107,6 @@ export function LayerGroupHeader({
         marginInlineStart: `${depth}rem`,
         width: `calc(100% - ${depth}rem)`,
       }}
-      onDragOver={(e) => onDragOver(e, group.id)}
-      onDrop={(e) => onDrop(e, group.id)}
     >
       <div className="flex min-w-0 items-center gap-1">
         <button
@@ -169,7 +172,7 @@ export function LayerGroupHeader({
         ) : (
           <span
             className="min-w-0 flex-1 truncate text-sm font-semibold"
-            title={t("layers.doubleClickToRename")}
+            title={`${group.name}\n${t("layers.doubleClickToRename")}`}
             onDoubleClick={(e: ReactMouseEvent) => {
               e.stopPropagation();
               beginGroupRename(group);
@@ -304,7 +307,7 @@ export function LayerGroupHeader({
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
-      {!group.collapsed && (
+      {!group.collapsed && !compactLayerList && (
         <LayerOpacitySlider
           label={t("layers.groupOpacity")}
           ariaLabel={t("layers.groupOpacityAria", { name: group.name })}

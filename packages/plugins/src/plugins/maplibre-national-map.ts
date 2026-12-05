@@ -1,3 +1,4 @@
+import { builtInPluginProperties } from "../builtin-plugin-metadata";
 import {
   buildLayerSpec,
   NationalMapControl,
@@ -5,6 +6,7 @@ import {
   type NationalMapControlOptions,
 } from "maplibre-gl-national-map";
 import type { GeoLibreLayer } from "@geolibre/core";
+import { pluginDisplayTitle } from "../plugin-i18n";
 import type { GeoLibreAppAPI, GeoLibrePlugin } from "../types";
 import { mountMapControlInPanel, unmountMapControlFromPanel } from "./dockable-map-control";
 import { getControlMap } from "./style-map";
@@ -127,12 +129,12 @@ const nationalMapAdapter: WebServiceAdapter<NationalMapControl> = {
 const nationalMapStoreSync = createWebServiceStoreSync(nationalMapAdapter);
 
 export const maplibreNationalMapPlugin: GeoLibrePlugin = {
-  id: "maplibre-gl-national-map",
-  name: "USGS National Map",
-  version: "0.1.1",
-  // The control's raster layers are mirrored into store layers; on ArcGIS its
-  // style is only recorded and the engine draws those store layers.
-  engines: ["maplibre", "mapbox", "arcgis"],
+  ...builtInPluginProperties("maplibre-gl-national-map"),
+
+  // The control's raster layers are mirrored into store layers; on ArcGIS and
+  // the Cesium globe its style is only recorded and the engine draws those
+  // store layers.
+
   activate: (app: GeoLibreAppAPI) => {
     if (!getControlMap(app) || !app.registerRightPanel || !app.openRightPanel) return false;
     if (!nationalMapControl) {
@@ -142,7 +144,7 @@ export const maplibreNationalMapPlugin: GeoLibrePlugin = {
     const activeControl = nationalMapControl;
     unregisterPanel = app.registerRightPanel({
       id: PANEL_ID,
-      title: "USGS National Map",
+      title: pluginDisplayTitle(app, "maplibre-gl-national-map", "USGS National Map"),
       dock: "replace-style",
       defaultWidth: 340,
       deactivatePluginOnClose: true,

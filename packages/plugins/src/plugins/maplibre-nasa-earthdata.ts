@@ -1,3 +1,4 @@
+import { builtInPluginProperties } from "../builtin-plugin-metadata";
 import {
   buildTileUrl,
   NasaEarthdataControl,
@@ -7,6 +8,7 @@ import {
   type NasaEarthdataEventHandler,
 } from "maplibre-gl-nasa-earthdata";
 import { useAppStore, type GeoLibreLayer } from "@geolibre/core";
+import { pluginDisplayTitle } from "../plugin-i18n";
 import type { GeoLibreAppAPI, GeoLibrePlugin } from "../types";
 import { mountMapControlInPanel, unmountMapControlFromPanel } from "./dockable-map-control";
 import { getControlMap } from "./style-map";
@@ -154,12 +156,12 @@ function storeTiles(layerId: string): string[] | null {
 const nasaEarthdataStoreSync = createWebServiceStoreSync(nasaEarthdataAdapter);
 
 export const maplibreNasaEarthdataPlugin: GeoLibrePlugin = {
-  id: "maplibre-gl-nasa-earthdata",
-  name: "NASA Earthdata",
-  version: "0.1.4",
-  // The control's raster layers are mirrored into store layers; on ArcGIS its
-  // style is only recorded and the engine draws those store layers.
-  engines: ["maplibre", "mapbox", "arcgis"],
+  ...builtInPluginProperties("maplibre-gl-nasa-earthdata"),
+
+  // The control's raster layers are mirrored into store layers; on ArcGIS and
+  // the Cesium globe its style is only recorded and the engine draws those
+  // store layers.
+
   activate: (app: GeoLibreAppAPI) => {
     if (!getControlMap(app) || !app.registerRightPanel || !app.openRightPanel) return false;
     if (!nasaEarthdataControl) {
@@ -169,7 +171,7 @@ export const maplibreNasaEarthdataPlugin: GeoLibrePlugin = {
     const activeControl = nasaEarthdataControl;
     unregisterPanel = app.registerRightPanel({
       id: PANEL_ID,
-      title: "NASA Earthdata",
+      title: pluginDisplayTitle(app, "maplibre-gl-nasa-earthdata", "NASA Earthdata"),
       dock: "replace-style",
       defaultWidth: 360,
       deactivatePluginOnClose: true,
@@ -204,9 +206,18 @@ export const maplibreNasaEarthdataPlugin: GeoLibrePlugin = {
   },
 };
 
-function getNasaEarthdataControlOptions(): NasaEarthdataControlOptions {
+/**
+ * Options the plugin builds the NASA Earthdata control with.
+ *
+ * @internal Exported for tests.
+ * @returns The control options.
+ */
+export function getNasaEarthdataControlOptions(): NasaEarthdataControlOptions {
   return {
     ...NASA_EARTHDATA_OPTIONS,
     position: "top-left",
+    // Panel adds probe GIBS first so a default date with no tiles falls back
+    // to the newest date that has imagery (issue #3259).
+    defaultDateFallback: true,
   };
 }

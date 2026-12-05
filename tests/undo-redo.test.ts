@@ -14,6 +14,7 @@ import {
   registerProjectRestoreHistory,
   undo,
   useAppStore,
+  withoutHistory,
 } from "../packages/core/src/store";
 import { createEmptyProject } from "../packages/core/src/project";
 
@@ -385,6 +386,48 @@ describe("undo/redo behavior", () => {
     assert.equal(useAppStore.getState().selectedLayerId, null);
   });
 
+  it("brings back a removed layer's widgets and legend entries on undo", () => {
+    const a = useAppStore.getState().addGeoJsonLayer("A", emptyFC);
+    useAppStore.getState().addWidget({ id: "w1", layerId: a, type: "histogram", field: "v" });
+    useAppStore
+      .getState()
+      .setLegend({ ...useAppStore.getState().legend, overrides: { [a]: { label: "Alpha" } } });
+    useAppStore.getState().removeLayer(a);
+    assert.equal(useAppStore.getState().widgets.length, 0);
+    assert.deepEqual(useAppStore.getState().legend.overrides, {});
+
+    undo();
+    assert.deepEqual(
+      useAppStore.getState().widgets.map((w) => w.id),
+      ["w1"],
+    );
+    assert.deepEqual(useAppStore.getState().legend.overrides, { [a]: { label: "Alpha" } });
+  });
+
+  it("records a legend edit as its own undo step", () => {
+    useAppStore.getState().setLegend({ ...useAppStore.getState().legend, title: "Before" });
+    useAppStore.getState().setLegend({ ...useAppStore.getState().legend, title: "After" });
+    undo();
+    assert.equal(useAppStore.getState().legend.title, "Before");
+  });
+
+  it("scrubs pane visibility and Print Layout blocks left pointing at a layer undo removed", () => {
+    useAppStore.getState().setMapGrid(1, 2);
+    const a = useAppStore.getState().addGeoJsonLayer("A", emptyFC);
+    // Untracked sections that reference A, as a snapshot layer restore leaves them.
+    useAppStore.setState((s) => ({
+      secondaryMapViews: s.secondaryMapViews.map((pane) => ({
+        ...pane,
+        layerVisibility: { [a]: false },
+      })),
+      printLayout: { ...s.printLayout, tableLayerId: a, showDataTable: true },
+    }));
+    undo(); // removes A
+    assert.deepEqual(useAppStore.getState().secondaryMapViews[0].layerVisibility, {});
+    assert.equal(useAppStore.getState().printLayout.tableLayerId, "");
+    assert.equal(useAppStore.getState().printLayout.showDataTable, false);
+  });
+
   it("resets the coalesce window when history is cleared mid-burst", () => {
     setHistoryCoalesceMs(50); // non-zero so a burst window is active
     useAppStore.getState().addGeoJsonLayer("A", emptyFC); // opens the window
@@ -412,6 +455,68 @@ describe("undo/redo behavior", () => {
     useAppStore.getState().loadProject(createEmptyProject("loaded"));
     assert.equal(pastLen(), 0);
     assert.equal(futureLen(), 0);
+  });
+
+  it("tracks nesting depth in withoutHistory and cancels active coalesce bursts on outermost entry", () => {
+    setHistoryCoalesceMs(50);
+    try {
+      const id = useAppStore.getState().addGeoJsonLayer("A", emptyFC);
+      assert.equal(pastLen(), 1);
+      withoutHistory(() => {
+        withoutHistory(() => {
+          useAppStore.getState().setLayerOpacity(id, 0.7);
+        });
+        // Inner withoutHistory must not prematurely resume recording.
+        useAppStore.getState().setLayerOpacity(id, 0.5);
+      });
+      assert.equal(pastLen(), 1);
+      // Outermost withoutHistory cancelled the prior coalesce window so the
+      // next user edit records its own step instead of rolling back the
+      // unrecorded change on undo.
+      useAppStore.getState().setLayerOpacity(id, 0.4);
+      assert.equal(pastLen(), 2);
+      undo();
+      assert.equal(useAppStore.getState().layers[0].opacity, 0.5);
+    } finally {
+      setHistoryCoalesceMs(0);
+    }
+  });
+
+  it("prunes dangling selectedFeatureIds on a surviving layer after undo", () => {
+    const id = useAppStore.getState().addGeoJsonLayer("Pts", {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          id: "f1",
+          properties: {},
+          geometry: { type: "Point", coordinates: [0, 0] },
+        },
+      ],
+    });
+    useAppStore.getState().updateLayer(id, {
+      geojson: {
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            id: "f1",
+            properties: {},
+            geometry: { type: "Point", coordinates: [0, 0] },
+          },
+          {
+            type: "Feature",
+            id: "f2",
+            properties: {},
+            geometry: { type: "Point", coordinates: [1, 1] },
+          },
+        ],
+      },
+    });
+    useAppStore.getState().selectFeatures(["f1", "f2"], "f2");
+    undo();
+    assert.deepEqual(useAppStore.getState().selectedFeatureIds, ["f1"]);
+    assert.equal(useAppStore.getState().selectedFeatureId, "f1");
   });
 });
 

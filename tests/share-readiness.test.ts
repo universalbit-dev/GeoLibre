@@ -80,6 +80,14 @@ describe("isPrivateHostname", () => {
       "::1",
       "fd00::1",
       "fe80::1",
+      // The whole fe80::/10 link-local block, through febf.
+      "fe90::1",
+      "febf::1",
+      "::",
+      // IPv4-mapped IPv6, dotted and as `URL` normalizes it.
+      "::ffff:127.0.0.1",
+      "::ffff:7f00:1",
+      "[::ffff:c0a8:101]",
       "gis-server",
       "tiles.local",
       "maps.internal",
@@ -101,6 +109,10 @@ describe("isPrivateHostname", () => {
       // A registered domain may start with the IPv6 unique-local prefix.
       "fd-services.com",
       "fe80.example.com",
+      // Just past fe80::/10, and IPv4-mapped public addresses.
+      "fec0::1",
+      "::ffff:8.8.8.8",
+      "::ffff:808:808",
     ]) {
       assert.equal(isPrivateHostname(host), false, host);
     }
@@ -178,6 +190,18 @@ describe("collectShareSources", () => {
           type: "xyz",
           source: { tiles: ["http://192.168.1.20:8080/{z}/{x}/{y}.png"] },
         }),
+        layer({
+          id: "c",
+          name: "Shared DEM",
+          type: "cog",
+          source: { url: "//server/share/dem.tif" },
+        }),
+        layer({
+          id: "d",
+          name: "CDN parcels",
+          type: "geojson",
+          source: { type: "geojson", data: "//cdn.example.com/parcels.json" },
+        }),
       ],
     });
     assert.deepEqual(
@@ -185,6 +209,12 @@ describe("collectShareSources", () => {
       [
         ["a", "local", "local-file", null],
         ["b", "local", "private-host", null],
+        // Not a local path any more (a UNC share), but still not the recipient's.
+        ["c", "local", "local-file", null],
+        // A protocol-relative URL cannot be told from a UNC share, so it is
+        // flagged the same way (as it was before UNC paths stopped counting
+        // as absolute local paths).
+        ["d", "local", "local-file", null],
       ],
     );
   });

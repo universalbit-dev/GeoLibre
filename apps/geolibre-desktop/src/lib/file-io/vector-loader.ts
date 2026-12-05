@@ -4,12 +4,20 @@
  * duckdb-rs fast path. Dispatches to the format readers by extension.
  */
 
-import { hasPathTraversal } from "@geolibre/core";
+import {
+  deleteVectorDataset,
+  hasPathTraversal,
+  isImdfZipBlob,
+  isImdfZipRange,
+  pinVectorDataset,
+  unpinVectorDataset,
+} from "@geolibre/core";
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
 import { readFile } from "@tauri-apps/plugin-fs";
 import type { FeatureCollection } from "geojson";
 import i18next from "i18next";
+import { readImdfZip } from "../imdf";
+import { imdfLoadedLayers } from "../imdf-layers";
 import { IS_MAS_BUILD } from "../build-flags";
 import {
   confirmLargeDataset,
@@ -21,6 +29,7 @@ import type { DuckDbVectorFile } from "../duckdb-vector-loader";
 import type { FileDialogFilter } from "../file-dialog-filters";
 import { isTauri } from "../is-tauri";
 import { parseKmlText } from "../kml";
+import { resolveKmlFeatureIcons } from "../kml-icons";
 import { SHAPEFILE_COMPANION_EXTENSIONS, shapefileCompanionPathsFromSelection } from "../mas-build";
 import {
   groundOverlaysFromKml,
@@ -34,7 +43,12 @@ import {
   type LoadedLayer,
   type LoadedVectorLayer,
 } from "./loaded-layer";
-import { localFileSizeBytes, readLocalFileBytes, readLocalFileText } from "./local-fs";
+import {
+  localFileSizeBytes,
+  readLocalFileBytes,
+  readLocalFileRange,
+  readLocalFileText,
+} from "./local-fs";
 import {
   browserSafeFileName,
   fileExtension,
@@ -45,7 +59,9 @@ import {
   VECTOR_FILE_DIALOG_EXTENSIONS,
 } from "./paths";
 import { loadShapefileZip } from "./shapefile-zip";
+import { notifyFileReadFailed } from "./notify-read-failure";
 import { toArrayBuffer } from "./shared";
+import { notifyNativeDataCopies, pickNativeDataFiles } from "./native-data-copy";
 import {
   isDelimitedTextFileName,
   parseDelimitedTextFile,
@@ -55,7 +71,11 @@ import {
   parsePolylineFileLayers,
   readDelimitedTextSource,
 } from "./vector-text-formats";
-import { assertFeatureCollection, isVectorLoadCancelled, loadDuckDbVector } from "./vector-shared";
+import {
+  assertFeatureCollection,
+  isVectorLoadCancelled,
+  loadDuckDbVectorWithDataset,
+} from "./vector-shared";
 
 // Built at call time so the filter-group label shown in the native file dialog
 // is translated (a module-level constant would freeze the English string).
@@ -118,6 +138,7 @@ async function readLocalFileTextOrEmpty(path: string): Promise<string> {
 interface NativeDuckDbVectorInvokeOptions {
   layer?: string;
   overrideSourceCrs?: string;
+  bbox?: [number, number, number, number];
 }
 
 interface NativeDuckDbVectorAttempt {
@@ -126,14 +147,38 @@ interface NativeDuckDbVectorAttempt {
 }
 
 function nativeDuckDbInvokeOptions(
-  options?: DuckDbVectorLoadOptions,
+  options?: DuckDbVectorLoadOptions & { bbox?: [number, number, number, number] },
 ): NativeDuckDbVectorInvokeOptions {
   return {
     ...(options?.layer?.trim() ? { layer: options.layer.trim() } : {}),
     ...(options?.overrideSourceCrs?.trim()
       ? { overrideSourceCrs: options.overrideSourceCrs.trim() }
       : {}),
+    ...(options?.bbox ? { bbox: options.bbox } : {}),
   };
+}
+
+/**
+ * Stream a native DuckDB vector query as raw binary IPC bytes (`flatgeobuf` or
+ * UTF-8 `geojson`) with optional WGS84 spatial bounding-box pushdown.
+ */
+export async function loadNativeVectorFileBinary(
+  path: string,
+  options?: {
+    layer?: string;
+    overrideSourceCrs?: string;
+    bbox?: [number, number, number, number];
+    format?: "flatgeobuf" | "geojson";
+  },
+): Promise<ArrayBuffer> {
+  if (!isTauri()) {
+    throw new Error("Binary native DuckDB streaming requires GeoLibre Desktop.");
+  }
+  return invoke<ArrayBuffer>("load_native_vector_file_binary", {
+    path,
+    ...nativeDuckDbInvokeOptions(options),
+    ...(options?.format ? { format: options.format } : {}),
+  });
 }
 
 async function tryLoadNativeDuckDbVectorPath(
@@ -218,7 +263,10 @@ async function loadBrowserVectorFile(
         data: await parseGeoJsonText(await file.text()),
         path: file.name,
       };
-    } catch {
+    } catch (error) {
+      // A malformed .geojson cannot be repaired by GDAL. Surface its parse
+      // error immediately instead of loading DuckDB and its spatial extension.
+      if (extension === "geojson" && error instanceof SyntaxError) throw error;
       // Some GDAL-backed vector formats use .json but are not GeoJSON
       // FeatureCollections. Let DuckDB Spatial try them before failing.
     }
@@ -241,7 +289,7 @@ async function loadBrowserVectorFile(
   if (!streamViaDuckDb && extension === "kml") {
     try {
       return {
-        data: parseKmlText(await file.text()),
+        data: await resolveKmlFeatureIcons(parseKmlText(await file.text())),
         path: file.name,
       };
     } catch {
@@ -289,16 +337,18 @@ async function loadBrowserVectorFile(
     }
   }
 
+  const loaded = await loadDuckDbVectorWithDataset(
+    {
+      name: file.name,
+      extension,
+      data: new Uint8Array(await file.arrayBuffer()),
+      siblingFiles,
+    },
+    options,
+  );
   return {
-    data: await loadDuckDbVector(
-      {
-        name: file.name,
-        extension,
-        data: new Uint8Array(await file.arrayBuffer()),
-        siblingFiles,
-      },
-      options,
-    ),
+    data: loaded.geojson,
+    ...(loaded.datasetId ? { datasetId: loaded.datasetId } : {}),
     path: file.name,
   };
 }
@@ -335,7 +385,7 @@ export interface PickedVectorFile {
  * @returns The picked vector files, each with its shapefile sidecars.
  */
 export async function pickVectorFilesWithSidecars(): Promise<PickedVectorFile[]> {
-  const selected = await open({
+  const selected = await pickNativeDataFiles({
     filters: vectorFileDialogFilters(),
     multiple: true,
   });
@@ -362,8 +412,10 @@ export async function pickVectorFilesWithSidecars(): Promise<PickedVectorFile[]>
       });
     } catch (error) {
       console.warn(`Could not read the selected file "${path}".`, error);
+      notifyFileReadFailed(path, error);
     }
   }
+  notifyNativeDataCopies(picked.map(({ sourcePath }) => sourcePath));
   return picked;
 }
 
@@ -452,6 +504,7 @@ async function loadTauriVectorFile(
 ): Promise<{
   data: FeatureCollection;
   path: string;
+  datasetId?: string;
 }> {
   const extension = fileExtension(path);
   // Decided from filesystem metadata, before the first byte is read, so an
@@ -473,7 +526,9 @@ async function loadTauriVectorFile(
         data: await parseGeoJsonText(await readLocalFileText(path)),
         path,
       };
-    } catch {
+    } catch (error) {
+      // Match the browser path: malformed GeoJSON needs no DuckDB fallback.
+      if (extension === "geojson" && error instanceof SyntaxError) throw error;
       // Some GDAL-backed vector formats use .json but are not GeoJSON
       // FeatureCollections. Let DuckDB Spatial try them before failing.
     }
@@ -502,7 +557,7 @@ async function loadTauriVectorFile(
   if (!streamViaDuckDb && extension === "kml") {
     try {
       return {
-        data: parseKmlText(await readLocalFileText(path)),
+        data: await resolveKmlFeatureIcons(parseKmlText(await readLocalFileText(path))),
         path,
       };
     } catch {
@@ -569,16 +624,18 @@ async function loadTauriVectorFile(
 
   try {
     const siblingFiles = extension === "shp" ? await readShapefileSiblings(path) : [];
+    const loaded = await loadDuckDbVectorWithDataset(
+      {
+        name: browserSafeFileName(path),
+        extension,
+        data: await readLocalFileBytes(path),
+        siblingFiles,
+      },
+      wasmOptions,
+    );
     return {
-      data: await loadDuckDbVector(
-        {
-          name: browserSafeFileName(path),
-          extension,
-          data: await readLocalFileBytes(path),
-          siblingFiles,
-        },
-        wasmOptions,
-      ),
+      data: loaded.geojson,
+      ...(loaded.datasetId ? { datasetId: loaded.datasetId } : {}),
       path,
     };
   } catch (error) {
@@ -638,6 +695,22 @@ async function readShapefileCompanionFiles(path: string, selectedPaths: string[]
   return files;
 }
 
+/** Release out-of-store GeoArrow datasets owned by discarded loaded layers. */
+function releaseLoadedVectorDatasets(layers: readonly LoadedLayer[]): void {
+  for (const layer of layers) {
+    if ("datasetId" in layer && layer.datasetId) {
+      deleteVectorDataset(layer.datasetId);
+    }
+  }
+}
+
+function pinLoadedDataset(layer: LoadedLayer, pinnedIds: string[]): void {
+  if ("datasetId" in layer && layer.datasetId) {
+    pinVectorDataset(layer.datasetId);
+    pinnedIds.push(layer.datasetId);
+  }
+}
+
 export async function loadDroppedVectorFiles(
   droppedFiles: FileList | File[],
   options?: DuckDbVectorLoadOptions,
@@ -653,6 +726,7 @@ export async function loadDroppedVectorFiles(
   }
 
   const layers: LoadedLayer[] = [];
+  const pinnedDatasetIds: string[] = [];
   try {
     for (const file of files) {
       const extension = fileExtension(file.name);
@@ -666,6 +740,20 @@ export async function loadDroppedVectorFiles(
       if (extension === "polyline") {
         layers.push(...parsePolylineFileLayers(await file.text(), file.name));
         continue;
+      }
+
+      if (extension === "zip") {
+        // An IMDF venue is a zip of GeoJSON, not a shapefile: it becomes a
+        // group of stacked, floor-picker-linked layers.
+        // Only the zip's central directory is read to decide, so a shapefile
+        // zip is read once, by the shapefile loader below.
+        if (await isImdfZipBlob(file)) {
+          const imdf = readImdfZip(new Uint8Array(await file.arrayBuffer()));
+          if (imdf) {
+            layers.push(...imdfLoadedLayers(imdf, file.name));
+            continue;
+          }
+        }
       }
 
       if (extension === "kmz") {
@@ -695,8 +783,14 @@ export async function loadDroppedVectorFiles(
           // fallback for an overlay-only KML can return an empty collection, and
           // an empty vector layer alongside the overlay is just clutter.
           const vector = await loadBrowserVectorFile(file, [], options);
-          if (vector.data.features.length > 0) {
-            layers.push(...splitKmlFolderLayers(vector.data, vector.path));
+          try {
+            if (vector.data.features.length > 0) {
+              layers.push(...splitKmlFolderLayers(vector.data, vector.path));
+            }
+          } finally {
+            // `splitKmlFolderLayers` produces per-folder GeoJSON layers without
+            // reusing the full-file handle, so release the original dataset.
+            if (vector.datasetId) deleteVectorDataset(vector.datasetId);
           }
         } catch (error) {
           // Declining the oversized-vector prompt, or a genuine parse failure,
@@ -726,7 +820,9 @@ export async function loadDroppedVectorFiles(
             )
           : [];
       try {
-        layers.push(await loadBrowserVectorFile(file, siblingFiles, options));
+        const loaded = await loadBrowserVectorFile(file, siblingFiles, options);
+        pinLoadedDataset(loaded, pinnedDatasetIds);
+        layers.push(loaded);
       } catch (error) {
         // The user declined this oversized file: skip it without abandoning the
         // rest of the dropped batch.
@@ -735,11 +831,15 @@ export async function loadDroppedVectorFiles(
       }
     }
   } catch (error) {
-    // A successful Super-Overlay earlier in a batch is not handed to the
-    // caller when a later file rejects, so its in-memory archive can never be
-    // claimed by a store layer. Free it before propagating the batch failure.
+    // A successful Super-Overlay or vector dataset earlier in a batch is not
+    // handed to the caller when a later file rejects, so its in-memory archive
+    // or GeoArrow batch can never be claimed by a store layer. Free both before
+    // propagating the batch failure.
     unregisterLoadedKmlSuperOverlays(layers);
+    releaseLoadedVectorDatasets(layers);
     throw error;
+  } finally {
+    for (const id of pinnedDatasetIds) unpinVectorDataset(id);
   }
 
   return layers;
@@ -753,6 +853,7 @@ export async function loadDroppedVectorPaths(
   if (!vectorPaths.length) return [];
 
   const layers: LoadedLayer[] = [];
+  const pinnedDatasetIds: string[] = [];
   try {
     for (const path of vectorPaths) {
       const extension = fileExtension(path);
@@ -778,6 +879,19 @@ export async function loadDroppedVectorPaths(
         }
         continue;
       }
+      if (extension === "zip") {
+        const size = await localFileSizeBytes(path);
+        if (
+          size !== undefined &&
+          (await isImdfZipRange(size, (offset, length) => readLocalFileRange(path, offset, length)))
+        ) {
+          const imdf = readImdfZip(await readLocalFileBytes(path));
+          if (imdf) {
+            layers.push(...imdfLoadedLayers(imdf, path));
+            continue;
+          }
+        }
+      }
       if (extension === "kmz") {
         try {
           layers.push(...(await loadKmzLayers(await readLocalFileBytes(path), path, options)));
@@ -802,8 +916,12 @@ export async function loadDroppedVectorPaths(
           // Only add a vector layer when it actually has features (an overlay-only
           // KML's DuckDB fallback can return an empty collection).
           const vector = await loadTauriVectorFile(path, options);
-          if (vector.data.features.length > 0) {
-            layers.push(...splitKmlFolderLayers(vector.data, vector.path));
+          try {
+            if (vector.data.features.length > 0) {
+              layers.push(...splitKmlFolderLayers(vector.data, vector.path));
+            }
+          } finally {
+            if (vector.datasetId) deleteVectorDataset(vector.datasetId);
           }
         } catch (error) {
           // Declining the oversized-vector prompt, or a genuine parse failure,
@@ -822,7 +940,9 @@ export async function loadDroppedVectorPaths(
         continue;
       }
       try {
-        layers.push(await loadTauriVectorFile(path, options));
+        const loaded = await loadTauriVectorFile(path, options);
+        pinLoadedDataset(loaded, pinnedDatasetIds);
+        layers.push(loaded);
       } catch (error) {
         // The user declined this oversized file: skip it without abandoning the
         // rest of the dropped batch.
@@ -832,7 +952,10 @@ export async function loadDroppedVectorPaths(
     }
   } catch (error) {
     unregisterLoadedKmlSuperOverlays(layers);
+    releaseLoadedVectorDatasets(layers);
     throw error;
+  } finally {
+    for (const id of pinnedDatasetIds) unpinVectorDataset(id);
   }
 
   return layers;

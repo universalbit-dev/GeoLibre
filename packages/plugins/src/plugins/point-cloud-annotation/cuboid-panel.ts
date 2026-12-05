@@ -20,19 +20,93 @@ import {
 import { resolveExportCrs, safeFileStem } from "./las-writer";
 import { getOverlayViewport, getRenderZOffset } from "./lidar-access";
 import { ObjectViews, boxFramePoints } from "./object-views";
-import { createOffsetProjector } from "./selection";
+import { createOffsetProjector, type OffsetProjector } from "./selection";
+import { withSelectChevron } from "../../panel-dom";
+
+/** Review status of a labelled object. */
+export type ObjectStatus = "new" | "reviewed" | "flagged";
+
+export const OBJECT_STATUSES: readonly ObjectStatus[] = ["new", "reviewed", "flagged"];
+
+/** Limits on free-form attributes, so a project file stays small and sane. */
+export const MAX_OBJECT_ATTRIBUTES = 32;
+export const MAX_ATTRIBUTE_KEY = 64;
+export const MAX_ATTRIBUTE_VALUE = 256;
 
 /** A labelled box. */
 export interface CuboidObject {
   id: number;
   classCode: number;
   box: Cuboid;
+  status: ObjectStatus;
+  /** Free-form name/value attributes (e.g. make, occluded). */
+  attributes: Record<string, string>;
 }
 
 /** Saved boxes for one source (URL is a value, so redaction can scrub it). */
 export interface EncodedCuboids {
   url: string;
-  boxes: { id: number; classCode: number; center: number[]; size: number[]; yaw: number }[];
+  boxes: {
+    id: number;
+    classCode: number;
+    center: number[];
+    size: number[];
+    yaw: number;
+    status?: ObjectStatus;
+    attributes?: Record<string, string>;
+  }[];
+}
+
+/**
+ * Cuts text to at most `length` UTF-16 code units without splitting a
+ * surrogate pair (the Python reader truncates the same way).
+ *
+ * @param text - The text.
+ * @param length - Maximum UTF-16 code units.
+ * @returns The prefix.
+ */
+export function clipText(text: string, length: number): string {
+  if (text.length <= length) return text;
+  const cut = text.slice(0, length);
+  const last = cut.charCodeAt(cut.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
+}
+
+/**
+ * Validates free-form attributes: string keys and values within the length
+ * limits, at most {@link MAX_OBJECT_ATTRIBUTES} of them.
+ *
+ * @param value - Anything (e.g. from a project file).
+ * @returns The attributes that pass, as a plain object.
+ */
+export function sanitizeAttributes(value: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) return out;
+  for (const [rawKey, rawValue] of Object.entries(value)) {
+    if (Object.keys(out).length >= MAX_OBJECT_ATTRIBUTES) break;
+    const key = clipText(rawKey.trim(), MAX_ATTRIBUTE_KEY);
+    if (!key || typeof rawValue !== "string" || key === "__proto__") continue;
+    out[key] = clipText(rawValue, MAX_ATTRIBUTE_VALUE);
+  }
+  return out;
+}
+
+/** Property names the box exports set themselves; an attribute cannot use them. */
+export const RESERVED_ATTRIBUTE_NAMES: ReadonlySet<string> = new Set([
+  "id",
+  "status",
+  "classification",
+  "class_name",
+  "z_min",
+  "z_max",
+  "length_m",
+  "width_m",
+  "height_m",
+  "yaw_deg",
+]);
+
+function parseStatus(value: unknown): ObjectStatus {
+  return OBJECT_STATUSES.includes(value as ObjectStatus) ? (value as ObjectStatus) : "new";
 }
 
 /** Boxes per source URL, saved with the project alongside point labels. */
@@ -49,12 +123,14 @@ export function encodeCuboids(): EncodedCuboids[] {
     .filter(([url, objects]) => objects.length > 0 && /^https?:\/\//i.test(url))
     .map(([url, objects]) => ({
       url,
-      boxes: objects.map(({ id, classCode, box }) => ({
+      boxes: objects.map(({ id, classCode, box, status, attributes }) => ({
         id,
         classCode,
         center: [...box.center],
         size: [...box.size],
         yaw: box.yaw,
+        ...(status !== "new" ? { status } : {}),
+        ...(Object.keys(attributes).length > 0 ? { attributes: { ...attributes } } : {}),
       })),
     }));
 }
@@ -89,6 +165,8 @@ export function loadCuboids(state: unknown): void {
         id,
         classCode: Number(saved.classCode) || 0,
         box: { center: saved.center, size: saved.size, yaw: saved.yaw },
+        status: parseStatus(saved.status),
+        attributes: sanitizeAttributes(saved.attributes),
       });
     }
     if (objects.length > 0) cuboidStore.set(entry.url, objects);
@@ -109,7 +187,7 @@ export function cuboidsToGeoJson(
 ): GeoJSON.FeatureCollection {
   return {
     type: "FeatureCollection",
-    features: objects.map(({ id, classCode, box }) => {
+    features: objects.map(({ id, classCode, box, status, attributes }) => {
       const corners = cuboidCorners(box);
       const ring = [0, 1, 2, 3, 0].map((k) => [corners[k][0], corners[k][1]]);
       return {
@@ -117,6 +195,10 @@ export function cuboidsToGeoJson(
         id,
         geometry: { type: "Polygon", coordinates: [ring] },
         properties: {
+          // Free-form attributes first, so a clashing name cannot replace a
+          // built-in property.
+          ...attributes,
+          status,
           id,
           classification: classCode,
           class_name: className(classCode),
@@ -142,11 +224,15 @@ export function cuboidsToGeoJson(
  * @param wkt - The source CRS WKT (WGS 84 when missing).
  * @returns The label as a JSON-serialisable object.
  */
-export function cuboidsToSegments(objects: readonly CuboidObject[], wkt: string | undefined) {
-  const crs = resolveExportCrs(wkt);
+export function cuboidsToSegments(
+  objects: readonly CuboidObject[],
+  wkt: string | undefined,
+  verticalScale?: number,
+) {
+  const crs = resolveExportCrs(wkt, verticalScale);
   return {
     format_version: "0.2",
-    annotations: objects.map(({ id, classCode, box }) => {
+    annotations: objects.map(({ id, classCode, box, status, attributes }) => {
       const frame = localFrame(box.center[1]);
       const [x, y] = crs.forward(box.center[0], box.center[1]);
       // Project a point a metre ahead along the heading to get the grid yaw
@@ -168,6 +254,7 @@ export function cuboidsToSegments(objects: readonly CuboidObject[], wkt: string 
           z: box.size[2] / crs.zFactor,
         },
         yaw: Math.atan2(ahead[1] - y, ahead[0] - x),
+        attributes: { ...attributes, status },
       };
     }),
   };
@@ -179,7 +266,13 @@ export interface CuboidHost {
   tr: (key: string, fallback: string, params?: Record<string, string | number>) => string;
   control: () => LidarControl | null;
   /** The running session, or null. */
-  session: () => { cloudId: string; cloudName: string; source: string | null; wkt?: string } | null;
+  session: () => {
+    cloudId: string;
+    cloudName: string;
+    source: string | null;
+    wkt?: string;
+    verticalScale?: number;
+  } | null;
   data: () => PointCloudData | null;
   classifications: () => Uint8Array | undefined;
   selection: () => Uint32Array;
@@ -191,6 +284,20 @@ export interface CuboidHost {
   assignClass: (indices: Uint32Array, code: number) => void;
   setStatus: (text: string) => void;
   exportText: (name: string, text: string) => void;
+  /** Flags the project as changed, so closing it asks to save. */
+  changed: () => void;
+  /** Optional screen-space projector override (used by the Cesium globe backend). */
+  createProjector?: (origin: readonly [number, number, number]) => OffsetProjector | null;
+  /** Optional vertical display offset override in metres (used by the Cesium globe backend). */
+  zOffset?: () => number;
+  /** Optional 3D wireframe renderer override (used by the Cesium globe backend). */
+  renderCuboids?: (
+    objects: readonly CuboidObject[],
+    selectedId: number | null,
+    zOffset: number,
+  ) => void;
+  /** Optional cleanup for {@link renderCuboids}. */
+  clearCuboids?: () => void;
 }
 
 const LAYER_ID = "pointcloud-annotation-cuboids";
@@ -209,6 +316,8 @@ export class CuboidSection {
   private readonly exportGeoJson: HTMLButtonElement;
   private readonly exportSegments: HTMLButtonElement;
   private selectedId: number | null = null;
+  /** Boxes whose attribute editor is expanded. */
+  private readonly openAttributes = new Set<number>();
   private views: ObjectViews | null = null;
   private unregisterViews: (() => void) | null = null;
   private frame = 0;
@@ -278,6 +387,7 @@ export class CuboidSection {
 
   /** Removes the wireframes and closes the views (session end). */
   clear(): void {
+    this.host.clearCuboids?.();
     this.host.control()?.getDeckOverlay()?.removeLayer(LAYER_ID);
     this.selectedId = null;
     this.host.app.closeFloatingPanel?.(VIEWS_PANEL_ID);
@@ -298,8 +408,15 @@ export class CuboidSection {
   }
 
   private add(box: Cuboid): void {
-    const object: CuboidObject = { id: this.nextId(), classCode: this.host.targetClass(), box };
+    const object: CuboidObject = {
+      id: this.nextId(),
+      classCode: this.host.targetClass(),
+      box,
+      status: "new",
+      attributes: {},
+    };
     this.objects().push(object);
+    this.host.changed();
     this.select(object.id);
     this.host.setStatus(
       this.host.tr("boxAdded", "Added box {{id}} ({{l}} × {{w}} × {{h}} m).", {
@@ -330,14 +447,23 @@ export class CuboidSection {
    * @param y - Pointer y in map-container pixels.
    */
   autoBoxAt(x: number, y: number): void {
-    const ctl = this.host.control();
     const data = this.host.data();
-    const viewport = ctl ? getOverlayViewport(ctl) : null;
-    if (!ctl || !data || !viewport) return;
+    if (!data) return;
+    let project: OffsetProjector | null = null;
+    let zOffset = 0;
+    if (this.host.createProjector) {
+      project = this.host.createProjector(data.coordinateOrigin);
+      zOffset = this.host.zOffset?.() ?? 0;
+    } else {
+      const ctl = this.host.control();
+      const viewport = ctl ? getOverlayViewport(ctl) : null;
+      if (!ctl || !viewport) return;
+      project = createOffsetProjector(viewport, data.coordinateOrigin);
+      zOffset = getRenderZOffset(ctl);
+    }
+    if (!project) return;
     const classes = this.host.classifications();
     const protectedClasses = this.host.protectedClasses();
-    const project = createOffsetProjector(viewport, data.coordinateOrigin);
-    const zOffset = getRenderZOffset(ctl);
     const out = new Float64Array(2);
     let seed = -1;
     let best = 8 * 8;
@@ -385,7 +511,10 @@ export class CuboidSection {
   private remove(id: number): void {
     const objects = this.objects();
     const index = objects.findIndex((object) => object.id === id);
-    if (index >= 0) objects.splice(index, 1);
+    if (index >= 0) {
+      objects.splice(index, 1);
+      this.host.changed();
+    }
     if (this.selectedId === id) {
       this.selectedId = null;
       this.host.app.closeFloatingPanel?.(VIEWS_PANEL_ID);
@@ -423,11 +552,13 @@ export class CuboidSection {
       const swatch = document.createElement("span");
       swatch.style.cssText = `width:10px;height:10px;border-radius:2px;background:rgb(${r},${g},${b});flex:none;`;
       const label = document.createElement("span");
-      label.textContent = `#${object.id} · ${object.box.size.map((v) => v.toFixed(1)).join(" × ")} m`;
+      label.textContent = `#${object.id} · ${object.box.size
+        .map((v) => v.toFixed(1))
+        .join(" × ")} m`;
       title.append(swatch, label);
       title.title = tr("editBox", "Edit in the side views");
       title.addEventListener("click", () => this.select(object.id));
-      const classSelect = document.createElement("select");
+      const classSelect = withSelectChevron(document.createElement("select"));
       classSelect.style.cssText =
         "padding:4px;border:1px solid hsl(var(--border));border-radius:4px;background:hsl(var(--background));min-width:0;";
       classSelect.style.setProperty("color", "hsl(var(--foreground))", "important");
@@ -440,7 +571,21 @@ export class CuboidSection {
       classSelect.setAttribute("aria-label", tr("boxClass", "Box class"));
       classSelect.addEventListener("change", () => {
         object.classCode = Number(classSelect.value);
+        this.host.changed();
         this.render();
+      });
+      const statusSelect = withSelectChevron(document.createElement("select"));
+      statusSelect.style.cssText = classSelect.style.cssText;
+      statusSelect.dataset.status = String(object.id);
+      for (const status of OBJECT_STATUSES) {
+        statusSelect.append(new Option(this.statusLabel(status), status));
+      }
+      statusSelect.value = object.status;
+      statusSelect.setAttribute("aria-label", tr("boxStatus", "Review status"));
+      statusSelect.addEventListener("change", () => {
+        object.status = parseStatus(statusSelect.value);
+        this.host.changed();
+        this.renderList();
       });
       const actions = document.createElement("div");
       actions.style.cssText = "display:flex;gap:4px;flex-wrap:wrap;";
@@ -459,7 +604,7 @@ export class CuboidSection {
         this.host.assignClass(this.pointsIn(object), object.classCode);
       });
       action("deleteBox", "Delete", () => this.remove(object.id));
-      row.append(title, classSelect, actions);
+      row.append(title, classSelect, statusSelect, this.attributesEditor(object), actions);
       this.list.append(row);
     }
     const hasBoxes = this.objects().length > 0;
@@ -467,11 +612,128 @@ export class CuboidSection {
     this.exportSegments.disabled = !hasBoxes;
   }
 
+  private statusLabel(status: ObjectStatus): string {
+    const tr = this.host.tr;
+    if (status === "reviewed") return tr("statusReviewed", "Reviewed");
+    if (status === "flagged") return tr("statusFlagged", "Flagged");
+    return tr("statusNew", "New");
+  }
+
+  /** A collapsible name/value editor for one box's attributes. */
+  private attributesEditor(object: CuboidObject): HTMLElement {
+    const tr = this.host.tr;
+    const details = document.createElement("details");
+    details.dataset.attributes = String(object.id);
+    // Stay open across re-renders while the user is editing.
+    details.open = this.openAttributes.has(object.id);
+    details.addEventListener("toggle", () => {
+      if (details.open) this.openAttributes.add(object.id);
+      else this.openAttributes.delete(object.id);
+    });
+    const summary = document.createElement("summary");
+    summary.style.cssText = "cursor:pointer;font-size:11px;";
+    const entries = Object.entries(object.attributes);
+    summary.textContent = tr("boxAttributes", "Attributes ({{count}})", {
+      count: entries.length,
+    });
+    details.append(summary);
+    const inputStyle =
+      "padding:3px;border:1px solid hsl(var(--border));border-radius:4px;background:transparent;color:inherit;min-width:0;flex:1;font-size:11px;";
+    const small =
+      "padding:2px 6px;border:1px solid hsl(var(--border));border-radius:4px;background:transparent;color:inherit;cursor:pointer;font-size:11px;";
+    for (const [key, value] of entries) {
+      const line = document.createElement("div");
+      line.style.cssText = "display:flex;gap:4px;align-items:center;margin-top:3px;";
+      line.dataset.attribute = key;
+      const name = document.createElement("span");
+      name.textContent = key;
+      name.style.cssText = "font-weight:600;font-size:11px;max-width:40%;overflow-wrap:anywhere;";
+      const input = document.createElement("input");
+      input.type = "text";
+      input.value = value;
+      input.maxLength = MAX_ATTRIBUTE_VALUE;
+      input.style.cssText = inputStyle;
+      input.setAttribute("aria-label", key);
+      input.addEventListener("change", () => {
+        object.attributes[key] = clipText(input.value, MAX_ATTRIBUTE_VALUE);
+        this.host.changed();
+      });
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.textContent = tr("attributeRemove", "Remove");
+      remove.style.cssText = small;
+      remove.addEventListener("click", () => {
+        delete object.attributes[key];
+        this.host.changed();
+        this.renderList();
+      });
+      line.append(name, input, remove);
+      details.append(line);
+    }
+    const add = document.createElement("div");
+    add.style.cssText = "display:flex;gap:4px;align-items:center;margin-top:3px;";
+    const keyInput = document.createElement("input");
+    keyInput.type = "text";
+    keyInput.maxLength = MAX_ATTRIBUTE_KEY;
+    keyInput.placeholder = tr("attributeName", "Name");
+    keyInput.setAttribute("aria-label", keyInput.placeholder);
+    keyInput.dataset.attributeKey = String(object.id);
+    keyInput.style.cssText = inputStyle;
+    const valueInput = document.createElement("input");
+    valueInput.type = "text";
+    valueInput.maxLength = MAX_ATTRIBUTE_VALUE;
+    valueInput.placeholder = tr("attributeValue", "Value");
+    valueInput.setAttribute("aria-label", valueInput.placeholder);
+    valueInput.dataset.attributeValue = String(object.id);
+    valueInput.style.cssText = inputStyle;
+    const addButton = document.createElement("button");
+    addButton.type = "button";
+    addButton.textContent = tr("attributeAdd", "Add");
+    addButton.dataset.attributeAdd = String(object.id);
+    addButton.style.cssText = small;
+    addButton.addEventListener("click", () => {
+      const key = clipText(keyInput.value.trim(), MAX_ATTRIBUTE_KEY);
+      // Own keys only: `key in` would also match Object.prototype names.
+      const full =
+        !Object.hasOwn(object.attributes, key) &&
+        Object.keys(object.attributes).length >= MAX_OBJECT_ATTRIBUTES;
+      if (RESERVED_ATTRIBUTE_NAMES.has(key)) {
+        this.host.setStatus(
+          tr("attributeReserved", "{{name}} is a built-in box property; choose another name.", {
+            name: key,
+          }),
+        );
+        return;
+      }
+      if (!key || key === "__proto__" || full) {
+        this.host.setStatus(
+          tr("attributeInvalid", "Give the attribute a name (at most {{count}} per box).", {
+            count: MAX_OBJECT_ATTRIBUTES,
+          }),
+        );
+        return;
+      }
+      this.host.changed();
+      object.attributes = {
+        ...object.attributes,
+        [key]: clipText(valueInput.value, MAX_ATTRIBUTE_VALUE),
+      };
+      this.renderList();
+    });
+    add.append(keyInput, valueInput, addButton);
+    details.append(add);
+    return details;
+  }
+
   private renderMap(): void {
+    const objects = this.host.session() ? this.objects() : [];
+    if (this.host.renderCuboids) {
+      this.host.renderCuboids(objects, this.selectedId, this.host.zOffset?.() ?? 0);
+      return;
+    }
     const ctl = this.host.control();
     const overlay = ctl?.getDeckOverlay();
     if (!ctl || !overlay) return;
-    const objects = this.host.session() ? this.objects() : [];
     if (objects.length === 0) {
       overlay.removeLayer(LAYER_ID);
       return;
@@ -500,6 +762,7 @@ export class CuboidSection {
         // Like the selection highlight: stay visible through the points.
         parameters: { depthTest: false } as Record<string, unknown>,
       }),
+      { overlay: true },
     );
   }
 
@@ -605,6 +868,7 @@ export class CuboidSection {
         return false;
     }
     object.box = next;
+    this.host.changed();
     this.render();
     return true;
   }
@@ -617,6 +881,7 @@ export class CuboidSection {
     const object = this.selected();
     if (!object) return;
     object.box = box;
+    this.host.changed();
     if (this.frame) return;
     this.frame = requestAnimationFrame(() => {
       this.frame = 0;
@@ -658,11 +923,13 @@ export class CuboidSection {
     } else {
       this.host.exportText(
         `${stem}-cuboids-segments-label.json`,
-        JSON.stringify(cuboidsToSegments(objects, session.wkt)),
+        JSON.stringify(cuboidsToSegments(objects, session.wkt, session.verticalScale)),
       );
     }
     this.host.setStatus(
-      this.host.tr("exportedBoxes", "Exported {{count}} boxes.", { count: objects.length }),
+      this.host.tr("exportedBoxes", "Exported {{count}} boxes.", {
+        count: objects.length,
+      }),
     );
   }
 }

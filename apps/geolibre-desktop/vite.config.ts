@@ -1,44 +1,33 @@
 import react from "@vitejs/plugin-react";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
-import type { IncomingMessage, ServerResponse } from "node:http";
+import type { IncomingMessage } from "node:http";
 import { createRequire } from "node:module";
 import path from "node:path";
-import type { RollupLog, WarningHandlerWithDefault } from "rollup";
-import type { OutputChunk, RolldownOptions } from "rolldown";
+import type { RolldownOptions } from "rolldown";
 import { fileURLToPath } from "node:url";
 import { defineConfig, loadEnv, type Plugin } from "vite";
 import { VitePWA } from "vite-plugin-pwa";
 import { bundledPlugins } from "./vite-plugins/bundled-plugins";
 import { copyCesiumAssets } from "./vite-plugins/copy-cesium-assets";
-import { copyRtlText } from "./vite-plugins/copy-rtl-text";
 import { copyVectorOps } from "./vite-plugins/copy-vector-ops";
-import {
-  proxyAircraftRequestGuarded,
-  proxyAdsbdbAircraftRequestGuarded,
-  proxyBinaryRequestGuarded,
-  proxyAustinCctvFrameRequestGuarded,
-  proxyCalgaryCctvFrameRequestGuarded,
-  proxyCaltransCctvFrameRequestGuarded,
-  proxyCctvCatalogRequestGuarded,
-  proxyCelestrakRequestGuarded,
-  proxyLaunchLibraryRequestGuarded,
-  proxyOverpassRequestGuarded,
-  proxyFirmsRequestGuarded,
-  proxyTransitRequestGuarded,
-  proxyOntarioCctvFrameRequestGuarded,
-  proxyNswCctvFrameRequestGuarded,
-} from "./vite-proxy-guard";
+import { isolateMaplibreRegistryPlugin } from "./vite-plugins/isolate-maplibre-registry";
+import { sharedH5wasmChunkPlugin, workerH5wasmFromMainPlugin } from "./vite-plugins/shared-h5wasm";
+import { wasmToolManifestsPlugin } from "./vite-plugins/wasm-tool-manifests";
 import { fastPathProxyPlugin } from "./vite-fast-path-proxy";
-
-const GEOAGENT_BROWSER_BUNDLE = "maplibre-gl-geoagent/dist/browser-";
 import { ARCGIS_SDK_HOST, ARCGIS_SDK_VERSION } from "../../packages/map/src/arcgis-sdk";
-
-const EARTH_ENGINE_CONTROL_BUNDLE = "maplibre-gl-earth-engine/dist/";
-const EARTH_ENGINE_BROWSER_BUNDLE = "@google/earthengine/build/browser.js";
+import { wmsProxyPlugin } from "./vite-dev-proxy";
+import { CODE_SPLITTING_GROUPS, bootBundleBudgetPlugin, onwarn } from "./vite-chunking";
 const GIS_CHUNK_WARNING_LIMIT_KB = 14000;
 const APP_BASE = process.env.GEOLIBRE_APP_BASE;
 const APP_VERSION = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
   .version as string;
+// The installed WASM tool engine's version, recorded in Object-Based Analysis
+// provenance (#3053). Its package does not export package.json, so read the
+// file from the hoisted workspace node_modules.
+const GEOLIBRE_WASM_VERSION = JSON.parse(
+  readFileSync(new URL("../../node_modules/geolibre-wasm/package.json", import.meta.url), "utf8"),
+).version as string;
 
 // Vite resolves `mode` from the `--mode` CLI flag (defaulting to `development`
 // for `vite`/`vite dev` and `production` for `vite build`). This shim runs at
@@ -178,11 +167,12 @@ if (NO_EXTERNAL_CDN) {
 // build output. Override with GEOLIBRE_PGLITE_CDN=0 to force-bundle it for a
 // fully offline build. The CDN URLs are pinned to the installed versions so they
 // cannot drift from the lockfile; PGlite resolves its own .wasm/.data/postgis.tar
-// relative to these. jsDelivr is already an allowed script-src in the web
-// (docker/nginx.conf) and desktop (tauri.conf.json) CSPs — it serves Pyodide — so
-// this adds no new external origin. Trade-off: the PostGIS SQL engine needs
-// network on FIRST use. After that, the web build's service worker runtime-caches
-// the jsDelivr-served Pyodide and PGlite/PostGIS engines (see the
+// relative to these. The web CSP (docker/nginx.conf) allows jsDelivr's /npm/
+// tree; the desktop CSP (tauri.conf.json) lists each package's version-pinned
+// path, so a PGlite bump must update that script-src entry too
+// (tests/tauri-csp.test.ts fails until it does). Trade-off: the PostGIS SQL
+// engine needs network on FIRST use. After that, the web build's service worker
+// runtime-caches the jsDelivr-served Pyodide and PGlite/PostGIS engines (see the
 // "geolibre-cdn-engines" CacheFirst rule below), so both the browser SQL and
 // Python features keep working offline. (The desktop Tauri build has no service
 // worker and still fetches these per the same first-use rule.)
@@ -196,6 +186,22 @@ const PGLITE_CDN = process.env.GEOLIBRE_PGLITE_CDN !== "0";
 // PGlite yet still ships a service worker.
 const IS_EMBED = process.env.GEOLIBRE_EMBED === "1";
 const PWA_DISABLED = IS_TAURI_BUILD || IS_EMBED;
+
+// Opt-in cross-origin isolation (COOP same-origin + COEP require-corp)
+// for multi-threaded WebAssembly with SharedArrayBuffer. Preserves standard embed
+// and third-party iframe compatibility when left unset or "0".
+// Read here, before the build-env allowlist below drops unknown VITE_ vars: the
+// flag configures the servers only and is not exposed to the bundle.
+const CROSS_ORIGIN_ISOLATION =
+  process.env.VITE_CROSS_ORIGIN_ISOLATION === "1" || process.env.CROSS_ORIGIN_ISOLATION === "1";
+const CROSS_ORIGIN_ISOLATION_SERVER = CROSS_ORIGIN_ISOLATION
+  ? {
+      headers: {
+        "Cross-Origin-Opener-Policy": "same-origin",
+        "Cross-Origin-Embedder-Policy": "require-corp",
+      },
+    }
+  : {};
 
 // ---------------------------------------------------------------------------
 // Build-time env exposed to the bundle.
@@ -266,11 +272,15 @@ const BUILD_ENV_KEYS = [
   "VITE_GEOLIBRE_CLERK_PUBLISHABLE_KEY",
   "VITE_GEOLIBRE_CLERK_WAITLIST",
   "VITE_ARCGIS_API_KEY",
+  "VITE_ARCGIS_OAUTH_CLIENT_ID",
   "VITE_GEOLIBRE_APP_NAME",
   "VITE_GEOLIBRE_COLLAB_URL",
+  "VITE_GEOLIBRE_DISABLE_REGIONAL_BASEMAPS",
   "VITE_GEOLIBRE_EMBED_ORIGINS",
   "VITE_GEOLIBRE_GA_MEASUREMENT_ID",
+  "VITE_GEOLIBRE_OVERPASS_URL",
   "VITE_GEOLIBRE_PLUGIN_REGISTRY_URL",
+  "VITE_GEOLIBRE_PROJECT_STORAGE",
   "VITE_GEOLIBRE_SHARE_URL",
   "VITE_GEOLIBRE_VIEWER_URL",
   "VITE_GOOGLE_MAPS_API_KEY",
@@ -397,8 +407,8 @@ const BUILD_ENV = pruneBuildEnv();
 // app can be hosted there at all. GitHub Pages allows 100 MB per file and needs
 // none of this.
 //
-// jsDelivr is already an allowed script-src in the web (docker/nginx.conf) and
-// desktop CSPs, and maplibre-gl-duckdb already loads its own DuckDB from there,
+// jsDelivr is already an allowed script-src in the web CSP (docker/nginx.conf),
+// and maplibre-gl-duckdb already loads its own DuckDB from there,
 // so this adds no new external origin. The web build's service worker
 // runtime-caches it after first use (the "geolibre-cdn-engines" rule below).
 // Ignored for the two targets that would be made worse by it, which is why this
@@ -475,6 +485,17 @@ function pgliteCdnUrl(pkg: string): string | null {
 }
 const PGLITE_CDN_URL = pgliteCdnUrl("@electric-sql/pglite");
 const PGLITE_POSTGIS_CDN_URL = pgliteCdnUrl("@electric-sql/pglite-postgis");
+// SHA-256 of the installed PostGIS extension bundle. The CDN loader downloads
+// that file from unpkg or jsDelivr (src/lib/pglite-postgis-bundle.ts) and checks
+// it against this digest, so either mirror serving other bytes is rejected.
+function pglitePostgisBundleSha256(): string | null {
+  if (!PGLITE_CDN) return null;
+  // The extension resolves `./postgis.tar.gz` next to its entry module.
+  const entry = pgliteCdnRequire.resolve("@electric-sql/pglite-postgis");
+  const bundle = readFileSync(path.join(path.dirname(entry), "postgis.tar.gz"));
+  return createHash("sha256").update(bundle).digest("hex");
+}
+const PGLITE_POSTGIS_BUNDLE_SHA256 = pglitePostgisBundleSha256();
 
 // CereusDB (Apache Sedona spatial SQL, compiled to WASM) ships a ~40 MB wasm
 // blob that brotli only shrinks to ~8.6 MB — the entire 27 → 36 MB desktop
@@ -519,25 +540,6 @@ function gdal3CdnPaths(): { wasm: string; data: string } | null {
   };
 }
 const GDAL3_CDN_PATHS = gdal3CdnPaths();
-const WMS_PROXY_PATH = "/__geolibre_wms_proxy";
-const WFS_PROXY_PATH = "/__geolibre_wfs_proxy";
-const CSW_PROXY_PATH = "/__geolibre_csw_proxy";
-const GPX_PROXY_PATH = "/__geolibre_gpx_proxy";
-const CELESTRAK_PROXY_PATH = "/__geolibre_celestrak";
-const LAUNCH_LIBRARY_PROXY_PATH = "/launch-library/recent";
-const OPEN_SKY_PROXY_PATH = "/opensky/states";
-const ADSB_LOL_MILITARY_PROXY_PATH = "/adsb-lol/military";
-const ADSBDB_AIRCRAFT_PROXY_PATH = "/adsbdb/aircraft";
-const TRANSIT_PROXY_PATH = "/transit/vehicles";
-const FIRMS_PROXY_PATH = "/firms/viirs";
-const AUSTIN_CCTV_FRAME_PROXY_PATH = "/cctv/austin";
-const CALGARY_CCTV_FRAME_PROXY_PATH = "/cctv/calgary";
-const CCTV_CATALOG_PROXY_PATH = "/cctv/catalog";
-const ONTARIO_CCTV_FRAME_PROXY_PATH = "/cctv/ontario";
-const NSW_CCTV_FRAME_PROXY_PATH = "/cctv/nsw";
-const CALTRANS_CCTV_FRAME_PROXY_PATH = "/cctv/caltrans";
-const OVERPASS_PROXY_PATH = "/overpass";
-const RASTER_PROXY_PATH = "/__geolibre_raster_proxy";
 const DUCKDB_WORKER_PATH_PART = "/@duckdb/duckdb-wasm/dist/";
 const DUCKDB_WORKER_SOURCE_MAP_RE =
   /\n?\/\/# sourceMappingURL=duckdb-browser-(?:eh|mvp)\.worker\.js\.map\s*$/;
@@ -553,439 +555,6 @@ const RADIX_OPTIMIZE_EXCLUDES = [
   "@radix-ui/react-slider",
   "@radix-ui/react-slot",
 ];
-
-function manualChunks(id: string): string | undefined {
-  // Lazy per-locale i18n catalogs (src/i18n/index.ts dynamic-imports every
-  // non-English locale). Give each its own predictably named `i18n-locale-<code>`
-  // chunk so the service worker can keep them OUT of the app-shell precache
-  // (globIgnored below) and CacheFirst-cache them on demand instead. The prefix
-  // is deliberately distinct from the auto-named `i18n-<hash>` chunk that holds
-  // the i18n init module + statically bundled English, which MUST stay precached
-  // for offline boot.
-  // Match any locale filename, including regional tags like `pt-BR` / `zh-Hans`
-  // (uppercase/mixed-case), so those chunks still get the `i18n-locale-` name
-  // and the Workbox exclusion below — not just the two-letter `[a-z]` codes.
-  const localeMatch = id.match(/\/i18n\/locales\/([^/]+)\.json(?:\?|$)/);
-  if (localeMatch && localeMatch[1] !== "en") return `i18n-locale-${localeMatch[1]}`;
-  if (!id.includes("node_modules")) return undefined;
-  // Only route JS/TS modules into manual chunks. The name-based rules below match
-  // on the module id, so a package's *stylesheet* (e.g.
-  // `maplibre-gl-duckdb/dist/style.css`, imported eagerly in main.tsx so plugin
-  // controls are styled) would otherwise be assigned to that package's JS chunk
-  // and bundled into it. Importing the CSS in the boot entry then forces the
-  // whole heavy plugin JS to load at boot just to fetch its stylesheet, dragging
-  // DuckDB, Earth Engine, GeoAgent, Mapillary, etc. into the offline-critical
-  // boot graph — a cold offline reload can't fetch those runtime-cached chunks
-  // and the shell never mounts (see e2e/pwa.spec.ts). Let CSS and other assets
-  // fall through to default handling so only their JS is code-split.
-  if (!/\.[mc]?[jt]sx?(?:\?|$)/.test(id)) return undefined;
-  // A `?url` import (e.g. the DuckDB worker script) is a one-line module that
-  // exports the asset's URL. Named after its package, it landed in that
-  // package's chunk, so importing the URL string fetched all of DuckDB-WASM.
-  if (/\?(?:[^#]*&)?url(?:&|$)/.test(id)) return undefined;
-  // Keep @duckdb/duckdb-wasm AND its apache-arrow dependency together in one
-  // lazily-fetched chunk. apache-arrow is shared with maplibre-gl-duckdb; if it
-  // is left to default chunking it can be hoisted into a chunk the eager
-  // `maplibre` chunk imports, dragging the heavy DuckDB engine into the app's
-  // offline-critical boot graph (the cold offline reload then can't fetch it and
-  // the shell never mounts — see e2e/pwa.spec.ts). Co-locating it here keeps both
-  // out of boot.
-  if (id.includes("@duckdb/duckdb-wasm")) return "duckdb";
-  if (id.includes("apache-arrow")) return "duckdb";
-  // PGlite + the ~18.8 MB PostGIS extension only load when the user picks the
-  // PostGIS SQL engine; keep them in their own lazily-fetched chunk.
-  if (id.includes("@electric-sql/pglite")) return "pglite";
-  if (id.includes("maplibre-gl-earth-engine")) {
-    return "maplibre-earth-engine";
-  }
-  if (id.includes("maplibre-gl-geoagent")) return "maplibre-geoagent";
-  if (id.includes("@google/earthengine")) return "earth-engine-browser";
-  if (id.includes("mapillary-js")) return "mapillary";
-  if (id.includes("@geoman-io/maplibre-geoman-free")) return "maplibre-geoman";
-  // gdal3.js JS glue (the big wasm/data load from the CDN); lazy on export only.
-  if (id.includes("gdal3.js")) return "gdal3";
-  // maplibre-gl-duckdb pulls in @duckdb/duckdb-wasm + apache-arrow and is only
-  // loaded on demand (the DuckDB map control). It must NOT fall through to the
-  // generic `maplibre-gl` rule below, which would fold it into the eager
-  // `maplibre` chunk and force DuckDB into boot. Give it its own lazy chunk.
-  if (id.includes("maplibre-gl-duckdb")) return "maplibre-duckdb";
-  if (id.includes("/mapbox-gl/")) return "mapbox";
-  // One chunk per `maplibre-gl-*` feature plugin (components, splat, 3d-tiles,
-  // lidar, …). A single shared chunk put ~12 MB of plugins, plus the
-  // dependencies they pull in (three, deck.gl, luma.gl), into the chunk that
-  // holds MapLibre core, which boots eagerly. Split per package, each plugin
-  // loads when its control is first used and boot fetches only MapLibre core.
-  const mapLibrePlugin = id.match(/\/node_modules\/(maplibre-gl-[^/]+)\//);
-  if (mapLibrePlugin) return mapLibrePlugin[1];
-  if (id.includes("maplibre-gl")) return "maplibre";
-  // Cesium is handled by a dedicated group in CODE_SPLITTING_GROUPS below, not
-  // here: a name returned from this function also captures the module's
-  // dependencies, which is how Cesium used to pull shared helpers into its
-  // chunk and onto the boot path.
-  // Returning undefined hands remaining node_modules back to Rollup's default
-  // chunking. We intentionally do not group them into a single "vendor" chunk:
-  // that produced a circular manual-chunks warning. Do not re-add a catch-all
-  // `return "vendor"` here without re-checking that warning.
-  return undefined;
-}
-
-// Rolldown code-splitting groups. A group captures its matched modules AND,
-// by default, their dependencies recursively, and an earlier capture wins over
-// a later `manualChunks` name. When Cesium was named from manualChunks, its
-// chunk swallowed Vite's dynamic-import preload helper, tslib, and dompurify.
-// The entry imports the preload helper, so the whole ~4.7 MB Cesium chunk was
-// modulepreloaded on every boot. The higher-priority groups here claim those
-// shared modules first. The Cesium and manualChunks groups do not follow
-// dependencies, so each named chunk holds only its own package.
-const CODE_SPLITTING_GROUPS = [
-  { name: "preload-helper", test: /vite\/preload-helper/, priority: 3 },
-  { name: "tslib", test: /\/node_modules\/tslib\//, priority: 3 },
-  { name: "dompurify", test: /\/node_modules\/dompurify\//, priority: 3 },
-  // Cesium only loads when a pane switches to the 3D globe. The globe imports
-  // `@cesium/engine` directly rather than the `cesium` wrapper: the wrapper
-  // re-exports `@cesium/widgets` too, and that barrel defeats tree-shaking. The
-  // `cesium` package is still a dependency (copy-cesium-assets stages its
-  // runtime Workers/Assets), so both paths are matched.
-  {
-    name: "cesium",
-    test: /\/node_modules\/(?:cesium|@cesium)\//,
-    includeDependenciesRecursively: false,
-    priority: 2,
-  },
-  // The named chunks from manualChunks do not follow dependencies either. With
-  // recursion, whichever named chunk reached a shared library first absorbed
-  // it: `maplibre-duckdb` held all of deck.gl and luma.gl, `maplibre-gl-raster`
-  // held loaders.gl, and `maplibre-gl-components` held three.js. Any startup
-  // code that needed one of those libraries then fetched the whole plugin
-  // chunk, about 5.7 MB of plugins at boot. Shared libraries now land in
-  // Rolldown's default chunks and load only with code that uses them.
-  {
-    name: (id: string) => manualChunks(id) ?? null,
-    includeDependenciesRecursively: false,
-    priority: 1,
-  },
-];
-
-// Upper bound on the minified JS the app entry imports statically, i.e. what
-// index.html modulepreloads before the shell can mount. It measured ~2.2 MB
-// when this guard was added (MapLibre core is ~1.2 MB of it); it was ~19 MB
-// while Cesium and every MapLibre plugin sat on the boot path. Raise it only
-// deliberately, after confirming the new eager code actually belongs at boot.
-const BOOT_JS_BUDGET_BYTES = 3 * 1024 * 1024;
-
-/**
- * Fails the build when the app entry's static import graph exceeds
- * BOOT_JS_BUDGET_BYTES or includes Cesium. Chunk-grouping regressions are
- * silent otherwise: the app still works, it just downloads megabytes more on
- * every launch.
- */
-function bootBundleBudgetPlugin(): Plugin {
-  return {
-    name: "geolibre-boot-bundle-budget",
-    apply: "build",
-    generateBundle(_, bundle) {
-      // Sizes are only meaningful once selectiveJsMinifyPlugin has run.
-      if (process.env.TAURI_DEBUG) return;
-      const entry = Object.values(bundle).find(
-        (chunk): chunk is OutputChunk =>
-          chunk.type === "chunk" && chunk.isEntry && chunk.name === "main",
-      );
-      // A missing entry would switch the guard off without anyone noticing,
-      // which is the kind of silent regression it exists to catch.
-      if (!entry) {
-        this.error(
-          'Boot bundle budget: no entry chunk named "main" found. Update ' +
-            "bootBundleBudgetPlugin if the build input key changed.",
-        );
-      }
-      const seen = new Set<string>();
-      const pending = [entry.fileName];
-      let bytes = 0;
-      const offenders: string[] = [];
-      while (pending.length > 0) {
-        const fileName = pending.pop()!;
-        if (seen.has(fileName)) continue;
-        seen.add(fileName);
-        const chunk = bundle[fileName];
-        if (chunk?.type !== "chunk") continue;
-        bytes += Buffer.byteLength(chunk.code);
-        if (chunk.moduleIds.some((id) => /\/node_modules\/(?:cesium|@cesium)\//.test(id))) {
-          offenders.push(`${fileName} contains Cesium`);
-        }
-        pending.push(...chunk.imports);
-      }
-      const mb = (n: number) => `${(n / 1024 / 1024).toFixed(2)} MB`;
-      if (bytes > BOOT_JS_BUDGET_BYTES) {
-        offenders.push(`boot JS is ${mb(bytes)}, over the ${mb(BOOT_JS_BUDGET_BYTES)} budget`);
-      }
-      if (offenders.length > 0) {
-        const largest = [...seen]
-          .map((fileName) => bundle[fileName])
-          .filter((chunk): chunk is OutputChunk => chunk?.type === "chunk")
-          .sort((a, b) => b.code.length - a.code.length)
-          .slice(0, 5)
-          .map((chunk) => `  ${chunk.fileName} (${mb(Buffer.byteLength(chunk.code))})`);
-        this.error(
-          `Boot bundle regression: ${offenders.join("; ")}.\n` +
-            `Largest statically imported chunks:\n${largest.join("\n")}\n` +
-            "See CODE_SPLITTING_GROUPS and manualChunks in vite.config.ts.",
-        );
-      }
-    },
-  };
-}
-
-function onwarn(warning: RollupLog, defaultHandler: WarningHandlerWithDefault): void {
-  if (
-    warning.code === "EVAL" &&
-    typeof warning.id === "string" &&
-    (warning.id.includes(GEOAGENT_BROWSER_BUNDLE) ||
-      warning.id.includes(EARTH_ENGINE_CONTROL_BUNDLE) ||
-      warning.id.includes(EARTH_ENGINE_BROWSER_BUNDLE))
-  ) {
-    return;
-  }
-
-  // Prebuilt third-party bundles (e.g. maplibre-gl-lidar's Emscripten/WASM
-  // glue, a UMD lib inside maplibre-gl-components) assign to `module.exports`
-  // behind `typeof module` guards. Rolldown flags this as a CommonJS variable
-  // in an ESM file, but the guard makes it a no-op in the browser. Silence it
-  // for vendored files only; a real occurrence in our own source still warns.
-  if (warning.code === "COMMONJS_VARIABLE_IN_ESM") {
-    const file =
-      (typeof warning.id === "string" ? warning.id : undefined) ?? warning.loc?.file ?? "";
-    if (file.includes("/node_modules/") || file.includes("\\node_modules\\")) {
-      return;
-    }
-  }
-
-  defaultHandler(warning);
-}
-
-function wmsProxyPlugin(): Plugin {
-  return {
-    name: "geolibre-wms-proxy",
-    configureServer(server) {
-      server.middlewares.use(WMS_PROXY_PATH, async (req, res) => {
-        try {
-          await proxyWmsRequest(req, res);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : "WMS proxy request failed";
-          res.statusCode = 502;
-          res.setHeader("content-type", "text/plain");
-          res.end(message);
-        }
-      });
-      server.middlewares.use(WFS_PROXY_PATH, async (req, res) => {
-        try {
-          await proxyBinaryRequestGuarded(req, res, WFS_PROXY_PATH);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : "WFS proxy request failed";
-          res.statusCode = 502;
-          res.setHeader("content-type", "text/plain");
-          res.end(message);
-        }
-      });
-      server.middlewares.use(CSW_PROXY_PATH, async (req, res) => {
-        try {
-          await proxyBinaryRequestGuarded(req, res, CSW_PROXY_PATH);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : "CSW proxy request failed";
-          res.statusCode = 502;
-          res.setHeader("content-type", "text/plain");
-          res.end(message);
-        }
-      });
-      server.middlewares.use(GPX_PROXY_PATH, async (req, res) => {
-        try {
-          await proxyBinaryRequestGuarded(req, res, GPX_PROXY_PATH);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : "GPX proxy request failed";
-          res.statusCode = 502;
-          res.setHeader("content-type", "text/plain");
-          res.end(message);
-        }
-      });
-      server.middlewares.use(CELESTRAK_PROXY_PATH, async (req, res) => {
-        try {
-          await proxyCelestrakRequestGuarded(req, res, CELESTRAK_PROXY_PATH);
-        } catch {
-          res.statusCode = 502;
-          res.setHeader("content-type", "text/plain");
-          res.end("CelesTrak proxy request failed");
-        }
-      });
-      server.middlewares.use(LAUNCH_LIBRARY_PROXY_PATH, async (_req, res) => {
-        try {
-          await proxyLaunchLibraryRequestGuarded(res);
-        } catch {
-          res.statusCode = 502;
-          res.setHeader("content-type", "text/plain");
-          res.end("Launch Library 2 proxy request failed");
-        }
-      });
-      server.middlewares.use(OPEN_SKY_PROXY_PATH, async (_req, res) => {
-        try {
-          await proxyAircraftRequestGuarded("opensky", res);
-        } catch {
-          res.statusCode = 502;
-          res.setHeader("content-type", "text/plain");
-          res.end("OpenSky proxy request failed");
-        }
-      });
-      server.middlewares.use(ADSB_LOL_MILITARY_PROXY_PATH, async (_req, res) => {
-        try {
-          await proxyAircraftRequestGuarded("military", res);
-        } catch {
-          res.statusCode = 502;
-          res.setHeader("content-type", "text/plain");
-          res.end("adsb.lol proxy request failed");
-        }
-      });
-      server.middlewares.use(ADSBDB_AIRCRAFT_PROXY_PATH, async (req, res) => {
-        try {
-          const requestUrl = new URL(
-            req.url ?? "",
-            `http://localhost${ADSBDB_AIRCRAFT_PROXY_PATH}`,
-          );
-          const icao = decodeURIComponent(requestUrl.pathname.replace(/^\//, ""));
-          await proxyAdsbdbAircraftRequestGuarded(icao, res);
-        } catch {
-          res.statusCode = 502;
-          res.setHeader("content-type", "text/plain");
-          res.end("ADSBDB proxy request failed");
-        }
-      });
-      server.middlewares.use(TRANSIT_PROXY_PATH, async (req, res) => {
-        try {
-          const requestUrl = new URL(req.url ?? "", `http://localhost${TRANSIT_PROXY_PATH}`);
-          const feedId = decodeURIComponent(requestUrl.pathname.replace(/^\//, ""));
-          await proxyTransitRequestGuarded(feedId, res);
-        } catch {
-          res.statusCode = 502;
-          res.setHeader("content-type", "text/plain");
-          res.end("Transit proxy request failed");
-        }
-      });
-      server.middlewares.use(FIRMS_PROXY_PATH, async (req, res) => {
-        try {
-          const requestUrl = new URL(req.url ?? "", `http://localhost${FIRMS_PROXY_PATH}`);
-          const satellite = decodeURIComponent(requestUrl.pathname.replace(/^\//, ""));
-          await proxyFirmsRequestGuarded(satellite, res);
-        } catch {
-          res.statusCode = 502;
-          res.setHeader("content-type", "text/plain");
-          res.end("NASA FIRMS proxy request failed");
-        }
-      });
-      server.middlewares.use(CALGARY_CCTV_FRAME_PROXY_PATH, async (req, res) => {
-        try {
-          const requestUrl = new URL(
-            req.url ?? "",
-            `http://localhost${CALGARY_CCTV_FRAME_PROXY_PATH}`,
-          );
-          const frameId = decodeURIComponent(requestUrl.pathname).match(/^\/(\d{1,4})\.jpg$/)?.[1];
-          await proxyCalgaryCctvFrameRequestGuarded(frameId ?? "", res);
-        } catch {
-          res.statusCode = 502;
-          res.setHeader("content-type", "text/plain");
-          res.end("Calgary CCTV frame request failed");
-        }
-      });
-      server.middlewares.use(AUSTIN_CCTV_FRAME_PROXY_PATH, async (req, res) => {
-        try {
-          const requestUrl = new URL(
-            req.url ?? "",
-            `http://localhost${AUSTIN_CCTV_FRAME_PROXY_PATH}`,
-          );
-          const frameId = decodeURIComponent(requestUrl.pathname).match(/^\/(\d{1,4})\.jpg$/)?.[1];
-          await proxyAustinCctvFrameRequestGuarded(frameId ?? "", res);
-        } catch {
-          res.statusCode = 502;
-          res.setHeader("content-type", "text/plain");
-          res.end("Austin CCTV frame request failed");
-        }
-      });
-      server.middlewares.use(CCTV_CATALOG_PROXY_PATH, async (req, res) => {
-        try {
-          const requestUrl = new URL(req.url ?? "", `http://localhost${CCTV_CATALOG_PROXY_PATH}`);
-          const provider = decodeURIComponent(requestUrl.pathname).match(
-            /^\/(ontario|drivebc|nsw|caltrans-(?:3|4|7|11))\.json$/,
-          )?.[1];
-          await proxyCctvCatalogRequestGuarded(provider ?? "", res);
-        } catch {
-          res.statusCode = 502;
-          res.setHeader("content-type", "text/plain");
-          res.end("CCTV catalog request failed");
-        }
-      });
-      server.middlewares.use(ONTARIO_CCTV_FRAME_PROXY_PATH, async (req, res) => {
-        try {
-          const requestUrl = new URL(
-            req.url ?? "",
-            `http://localhost${ONTARIO_CCTV_FRAME_PROXY_PATH}`,
-          );
-          const frameId = decodeURIComponent(requestUrl.pathname).match(
-            /^\/([A-Za-z0-9_.-]{1,64})$/,
-          )?.[1];
-          await proxyOntarioCctvFrameRequestGuarded(frameId ?? "", res);
-        } catch {
-          res.statusCode = 502;
-          res.setHeader("content-type", "text/plain");
-          res.end("Ontario CCTV frame request failed");
-        }
-      });
-      server.middlewares.use(NSW_CCTV_FRAME_PROXY_PATH, async (req, res) => {
-        try {
-          const requestUrl = new URL(req.url ?? "", `http://localhost${NSW_CCTV_FRAME_PROXY_PATH}`);
-          const frameId = decodeURIComponent(requestUrl.pathname).match(
-            /^\/([a-z0-9_.&-]{1,100}\.(?:jpe?g))$/i,
-          )?.[1];
-          await proxyNswCctvFrameRequestGuarded(frameId ?? "", res);
-        } catch {
-          res.statusCode = 502;
-          res.setHeader("content-type", "text/plain");
-          res.end("NSW CCTV frame request failed");
-        }
-      });
-      server.middlewares.use(CALTRANS_CCTV_FRAME_PROXY_PATH, async (req, res) => {
-        try {
-          const requestUrl = new URL(
-            req.url ?? "",
-            `http://localhost${CALTRANS_CCTV_FRAME_PROXY_PATH}`,
-          );
-          const match = decodeURIComponent(requestUrl.pathname).match(
-            /^\/(3|4|7|11)\/([a-z0-9-]{1,100})\.jpg$/i,
-          );
-          await proxyCaltransCctvFrameRequestGuarded(match?.[1] ?? "", match?.[2] ?? "", res);
-        } catch {
-          res.statusCode = 502;
-          res.setHeader("content-type", "text/plain");
-          res.end("Caltrans CCTV frame request failed");
-        }
-      });
-      server.middlewares.use(OVERPASS_PROXY_PATH, async (req, res) => {
-        try {
-          await proxyOverpassRequestGuarded(req, res);
-        } catch {
-          res.statusCode = 502;
-          res.setHeader("content-type", "text/plain");
-          res.end("Overpass proxy request failed");
-        }
-      });
-      server.middlewares.use(RASTER_PROXY_PATH, async (req, res) => {
-        try {
-          await proxyBinaryRequestGuarded(req, res, RASTER_PROXY_PATH);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : "Raster proxy request failed";
-          res.statusCode = 502;
-          res.setHeader("content-type", "text/plain");
-          res.end(message);
-        }
-      });
-    },
-  };
-}
 
 function stripDuckDbWorkerSourcemapPlugin(): Plugin {
   return {
@@ -1023,6 +592,53 @@ function stripDuckDbWorkerSourcemapPlugin(): Plugin {
           asset.source = source.replace(DUCKDB_WORKER_SOURCE_MAP_RE, "");
         }
       }
+    },
+  };
+}
+
+/**
+ * Keep the redistributed build within its dependencies' licenses.
+ *
+ * Fails the build if proprietary Mapbox GL JS or its stylesheet is imported,
+ * including transitively; `loadMapboxGl` fetches it from Mapbox's CDN instead. Also
+ * emits the license and source link the LGPL requires for the gdal3.js loader,
+ * the one LGPL file in the bundle.
+ *
+ * @returns The Vite plugin.
+ */
+function thirdPartyLicensePlugin(): Plugin {
+  return {
+    name: "geolibre-third-party-licenses",
+    apply: "build",
+    enforce: "pre",
+    load(id) {
+      if (id.replaceAll("\\", "/").includes("/node_modules/mapbox-gl/")) {
+        this.error(
+          `${id} reached the build. Mapbox GL JS is proprietary and must not be bundled; use loadMapboxGl.`,
+        );
+      }
+      return null;
+    },
+    generateBundle() {
+      const { dir, manifest } = findPackageManifest(
+        pgliteCdnRequire.resolve("gdal3.js"),
+        "gdal3.js",
+      );
+      this.emitFile({
+        type: "asset",
+        fileName: "licenses/gdal3.js/LICENSE",
+        source: readFileSync(path.join(dir, "LICENSE"), "utf8"),
+      });
+      this.emitFile({
+        type: "asset",
+        fileName: "licenses/gdal3.js/NOTICE.txt",
+        source: [
+          `GeoLibre's Georeferencer export uses gdal3.js ${manifest.version}, unmodified.`,
+          "gdal3.js is licensed under the GNU Lesser General Public License, version 2.1 or later; see LICENSE in this directory.",
+          `Source code: https://github.com/bugra9/gdal3.js/tree/v${manifest.version}`,
+          "",
+        ].join("\n"),
+      });
     },
   };
 }
@@ -1238,10 +854,6 @@ function safeDecodeURIComponent(value: string): string {
   }
 }
 
-async function proxyWmsRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-  await proxyBinaryRequestGuarded(req, res, WMS_PROXY_PATH);
-}
-
 // Installable, offline-capable web build. See docs/architecture.md (Offline /
 // PWA). The service worker precaches the app shell (HTML + the JS/CSS chunks the
 // map needs to boot) and runtime-caches the heavy, lazily-fetched same-origin
@@ -1320,9 +932,11 @@ function pwaPlugin(): Plugin[] {
     // subsequent requests. We deliberately suppress workbox's default
     // force-reload-on-activate via `onNeedReload` in main.tsx — that reload
     // fired spuriously on the relative-base `/demo/` subpath and discarded map
-    // state. Page refreshes are left to installStaleChunkReload
-    // (src/lib/stale-chunk-reload.ts), which reloads on-demand only when a now
-    // orphaned lazy chunk actually 404s; precached chunks never 404.
+    // state. Instead the user is offered a reload (src/lib/app-update.ts) once
+    // the deployed index.html is confirmed to load a different build, and
+    // installStaleChunkReload (src/lib/stale-chunk-reload.ts) still reloads
+    // on-demand if a now orphaned lazy chunk 404s first; precached chunks never
+    // 404.
     registerType: "autoUpdate",
     // We register the SW by hand in main.tsx so registration lives next to the
     // stale-chunk reload it coordinates with; no auto-injected snippet.
@@ -1397,26 +1011,53 @@ function pwaPlugin(): Plugin[] {
           // engine. Caching them here is what lets the browser SQL (PostGIS),
           // Sedona SQL, and Python features work OFFLINE after their first online
           // use — closing the gap noted at the top of this file. jsDelivr sends
-          // permissive CORS headers, so these come back as normal (non-opaque)
-          // 200s and can be revalidated/evicted like any cache entry. When
+          // permissive CORS headers; the fetch policy below requires readable
+          // 200 responses even for classic-worker requests. When
           // GEOLIBRE_PGLITE_CDN=0 / GEOLIBRE_CEREUS_CDN=0, those engines are
           // bundled under /assets/ instead and this rule simply never matches them
           // (Pyodide is always CDN-loaded regardless).
+          // The PostGIS bundle is fetched from unpkg first (jsDelivr's cache
+          // miss for that ~20 MB file times out, issue #3472; see
+          // src/lib/pglite-postgis-bundle.ts), so cache that path there too.
           urlPattern: ({ url }: { url: URL }) =>
-            url.hostname === "cdn.jsdelivr.net" &&
-            (url.pathname.startsWith("/pyodide/") ||
-              url.pathname.startsWith("/npm/@electric-sql/") ||
-              url.pathname.startsWith("/npm/@cereusdb/") ||
-              // Only populated when GEOLIBRE_DUCKDB_WASM_CDN=1 moves the engine
-              // off the origin; harmless otherwise. maplibre-gl-duckdb fetches
-              // its own DuckDB from here regardless, so this caches that too.
-              url.pathname.startsWith("/npm/@duckdb/") ||
-              url.pathname.startsWith("/npm/gdal3.js")),
+            (url.hostname === "unpkg.com" &&
+              url.pathname.startsWith("/@electric-sql/pglite-postgis@")) ||
+            (url.hostname === "cdn.jsdelivr.net" &&
+              (url.pathname.startsWith("/pyodide/") ||
+                url.pathname.startsWith("/npm/@electric-sql/") ||
+                url.pathname.startsWith("/npm/@cereusdb/") ||
+                // Only populated when GEOLIBRE_DUCKDB_WASM_CDN=1 moves the engine
+                // off the origin; harmless otherwise. maplibre-gl-duckdb fetches
+                // its own DuckDB from here regardless, so this caches that too.
+                url.pathname.startsWith("/npm/@duckdb/") ||
+                url.pathname.startsWith("/npm/gdal3.js"))),
           handler: "CacheFirst",
           options: {
             cacheName: "geolibre-cdn-engines",
             expiration: { maxEntries: 400, maxAgeSeconds: 60 * 60 * 24 * 30 },
-            cacheableResponse: { statuses: [0, 200] },
+            // Classic-worker importScripts defaults to no-cors, while the console's
+            // dynamic import requires CORS. Fetch a readable response for both.
+            fetchOptions: { mode: "cors", credentials: "omit" },
+            cacheableResponse: { statuses: [200] },
+            plugins: [
+              {
+                // Older service workers stored opaque status-0 responses. Ignore
+                // those hits so affected profiles recover on their next request,
+                // retaining readable entries for offline use (issue #3607).
+                cachedResponseWillBeUsed: async ({
+                  cachedResponse,
+                }: {
+                  cachedResponse?: Response;
+                }) => (cachedResponse?.status === 200 ? cachedResponse : undefined),
+                // A legacy opaque entry is still usable by a classic worker
+                // offline. Never return it to a CORS/module request.
+                handlerDidError: async ({ request }: { request: Request }) => {
+                  if (request.mode !== "no-cors") return undefined;
+                  const cached = await (await caches.open("geolibre-cdn-engines")).match(request);
+                  return cached?.type === "opaque" ? cached : undefined;
+                },
+              },
+            ],
           },
         },
         {
@@ -1470,17 +1111,22 @@ export default defineConfig({
     ...(CEREUS_CDN ? [cereusCdnLoaderPlugin()] : []),
     duckdbWasmBundlesPlugin(),
     stripDuckDbWorkerSourcemapPlugin(),
+    thirdPartyLicensePlugin(),
+    isolateMaplibreRegistryPlugin(),
     projectUrlQueryPlugin(),
+    wasmToolManifestsPlugin(
+      fileURLToPath(new URL("../../node_modules/geolibre-wasm/", import.meta.url)),
+    ),
     bundledPlugins(path.resolve(__dirname, "public/plugins")),
     copyVectorOps(
       path.resolve(__dirname, "../../backend/geolibre_server/geolibre_server/vector_ops.py"),
       path.resolve(__dirname, "src/lib/pyodide/vector_ops.generated.py"),
     ),
-    copyRtlText(path.resolve(__dirname, "src/lib/vendor/mapbox-gl-rtl-text.generated.js")),
     copyCesiumAssets(path.resolve(__dirname, "public/cesium")),
     react(),
     wmsProxyPlugin(),
     fastPathProxyPlugin(),
+    sharedH5wasmChunkPlugin(),
     selectiveJsMinifyPlugin(),
     bootBundleBudgetPlugin(),
     removeJupyterLiteFromTauriDistPlugin(),
@@ -1489,12 +1135,14 @@ export default defineConfig({
   clearScreen: false,
   define: {
     __GEOLIBRE_VERSION__: JSON.stringify(APP_VERSION),
+    __GEOLIBRE_WASM_VERSION__: JSON.stringify(GEOLIBRE_WASM_VERSION),
     __GEOLIBRE_STORE_BUILD__: JSON.stringify(IS_STORE_BUILD),
     __GEOLIBRE_MAS_BUILD__: JSON.stringify(IS_MAS_BUILD),
     __GEOLIBRE_EMBED_BUILD__: JSON.stringify(IS_EMBED),
     __NO_EXTERNAL_CDN__: JSON.stringify(NO_EXTERNAL_CDN),
     __PGLITE_CDN_URL__: JSON.stringify(PGLITE_CDN_URL),
     __PGLITE_POSTGIS_CDN_URL__: JSON.stringify(PGLITE_POSTGIS_CDN_URL),
+    __PGLITE_POSTGIS_BUNDLE_SHA256__: JSON.stringify(PGLITE_POSTGIS_BUNDLE_SHA256),
     __CEREUS_WASM_CDN_URL__: JSON.stringify(CEREUS_WASM_CDN_URL),
     __GDAL3_CDN_PATHS__: JSON.stringify(GDAL3_CDN_PATHS),
     // The allowlisted build-time env (see BUILD_ENV_KEYS). runtime-env.ts reads
@@ -1517,6 +1165,7 @@ export default defineConfig({
     // answered with "Blocked request". `.ts.net` names are only resolvable
     // inside the tailnet, so allowing them does not widen public exposure.
     allowedHosts: [".ts.net"],
+    ...CROSS_ORIGIN_ISOLATION_SERVER,
     watch: {
       // Never watch the Rust side. `tauri dev` runs this dev server as its
       // `beforeDevCommand` and then starts cargo in the same tree, so the
@@ -1532,15 +1181,26 @@ export default defineConfig({
       ignored: ["**/src-tauri/**"],
     },
   },
+  preview: {
+    ...CROSS_ORIGIN_ISOLATION_SERVER,
+  },
   worker: {
     format: "es",
     // Worker bundles are separate builds that do not inherit the top-level
     // plugins, and `build.minify` is off, so without this the MapLibre worker
     // (loaded on every map start) and the tool workers ship unminified.
-    plugins: () => [selectiveJsMinifyPlugin()],
+    // The remote NetCDF worker imports the main build's h5wasm chunk by URL
+    // rather than bundling its own 4.8 MB copy (see vite-plugins/shared-h5wasm.ts).
+    // This applies to every worker build: a new worker that imports h5wasm must
+    // also call setH5wasmUrl (src/workers/h5wasm-url.ts) before its first use.
+    plugins: () => [
+      workerH5wasmFromMainPlugin(path.resolve(__dirname, "src/workers/h5wasm-from-main.ts")),
+      selectiveJsMinifyPlugin(),
+    ],
   },
   envPrefix: ["VITE_", "TAURI_"],
   optimizeDeps: {
+    rolldownOptions: { plugins: [isolateMaplibreRegistryPlugin()] },
     // Pre-bundle the AI Assistant's heavy deps at dev-server startup. They are
     // only reached through the lazily-imported assistant panel (and, for the
     // provider models, through dynamic import() inside it), so Vite would

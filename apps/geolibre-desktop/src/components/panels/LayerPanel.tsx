@@ -1,4 +1,5 @@
 import {
+  type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
   Fragment,
@@ -13,9 +14,11 @@ import { useTranslation } from "react-i18next";
 import {
   BLANK_BASEMAP,
   DEFAULT_BASEMAP,
+  getLayerFeatureCount,
   getPlanetaryBasemapById,
   getPlanetaryBasemapByStyleUrl,
   PLANET_SWITCHER_OPTIONS,
+  normalizeArcgisWkid,
   useAppStore,
   layerGroupDepth,
   layerGroupMoveability,
@@ -23,15 +26,27 @@ import {
   layerPanelGroupHeaders,
 } from "@geolibre/core";
 import type { EllipsoidId, GeoLibreLayer, LayerGroup } from "@geolibre/core";
-import { getTemporalLayersVersion, subscribeTemporalLayers } from "@geolibre/plugins";
-import type { MapEngine } from "@geolibre/map";
+import { BASEMAP_CONTROL_PLUGIN_ID } from "@geolibre/plugins/plugin-ids";
+import {
+  getTemporalLayersVersion,
+  subscribeTemporalLayers,
+} from "@geolibre/plugins/temporal-layers";
+import { arcgisSceneMode, rendererCapabilities, type MapEngine } from "@geolibre/map";
 import { getIsMobileViewport } from "../../hooks/useIsMobileViewport";
+import { useSideSheet } from "../../hooks/useSideSheet";
 import type { ThemeMode } from "../../hooks/useThemeMode";
 import { usePluginRegistry } from "../../hooks/usePlugins";
 import { useDesktopSettingsStore } from "../../hooks/useDesktopSettings";
+import { useLayoutOptions } from "../../hooks/useLayoutOptions";
+import { entryMenuOffered } from "../../lib/deployment-gates";
 import { isMobile } from "../../lib/is-mobile";
 import { masHidesDataSource } from "../../lib/mas-build";
-import { activeInterfaceProfile, isDataSourceVisible } from "../../lib/ui-profile";
+import {
+  activeInterfaceProfile,
+  isDataSourceVisible,
+  isMenuVisible,
+  isPluginVisible,
+} from "../../lib/ui-profile";
 import { Button, ScrollArea, Separator } from "@geolibre/ui";
 import { Layers, PanelLeftOpen } from "lucide-react";
 import { PasteStyleDialog } from "./PasteStyleDialog";
@@ -39,8 +54,13 @@ import { participantCanEditLayer } from "../../lib/collab-protocol";
 import type { CollaborationApi } from "../../hooks/useCollaboration";
 import { BasemapPickerDialog } from "./BasemapPickerDialog";
 import { LayerPanelPlaceSearch } from "./LayerPanelPlaceSearch";
+import { AppControlsPanel } from "./AppControlsPanel";
 import { useMapCapabilities } from "../../hooks/useMapCapabilities";
-import { ADD_DATA_DIALOG_SOURCES, BACKGROUND_SELECTION_ID } from "./layer-panel/layer-panel-utils";
+import {
+  ADD_DATA_DIALOG_SOURCES,
+  BACKGROUND_SELECTION_ID,
+  emptyLayersHintKey,
+} from "./layer-panel/layer-panel-utils";
 import { BackgroundAppearanceDialog, BackgroundLayerRow } from "./layer-panel/BackgroundLayerRow";
 import { BindTimeSliderDialog } from "./layer-panel/BindTimeSliderDialog";
 import type { LayerActionsMenuShared } from "./layer-panel/LayerActionsMenu";
@@ -56,14 +76,16 @@ import {
 import { RemoveLayerDialog } from "./layer-panel/RemoveLayerDialog";
 import { useLayerActions } from "./layer-panel/useLayerActions";
 import { useLayerDragAndDrop } from "./layer-panel/useLayerDragAndDrop";
-import { useLayerRefresh } from "./layer-panel/useLayerRefresh";
+import type { LayerRefresh } from "./layer-panel/useLayerRefresh";
 import { useLayerRename } from "./layer-panel/useLayerRename";
 import { useLayerSelection } from "./layer-panel/useLayerSelection";
 import { useTimeSliderBinding } from "./layer-panel/useTimeSliderBinding";
+import { setLayersPanelCollapsed } from "../../lib/layer-panel-collapse";
 
 interface LayerPanelProps {
   themeMode: ThemeMode;
   mapControllerRef: RefObject<MapEngine | null>;
+  refresh: LayerRefresh;
   collaborationApi?: CollaborationApi;
   onResizeStart: (event: ReactPointerEvent<HTMLDivElement>) => void;
   /** Id of the layer currently in a geometry-edit session, or null. */
@@ -115,6 +137,7 @@ interface LayerPanelProps {
 export function LayerPanel({
   themeMode,
   mapControllerRef,
+  refresh,
   collaborationApi,
   onResizeStart,
   geometryEditLayerId,
@@ -134,31 +157,71 @@ export function LayerPanel({
     (s) => activeInterfaceProfile(s.desktopSettings.uiProfile) === "beginner",
   );
   const uiProfile = useDesktopSettingsStore((s) => s.desktopSettings.uiProfile);
+  // The empty-panel hint names the Add data and Plugins menus, so it follows
+  // the same gate TopToolbar applies before rendering them.
+  const deploymentCapabilities = useAppStore((s) => s.deploymentCapabilities);
+  const { viewer } = useLayoutOptions();
+  const emptyHintKey = emptyLayersHintKey({
+    beginner: isBeginnerProfile,
+    canAddData: entryMenuOffered("addData", {
+      viewer,
+      capabilities: deploymentCapabilities,
+      menuVisible: isMenuVisible(uiProfile, "addData"),
+    }),
+    // The hint names Plugins → Basemaps, so the profile must also list that plugin.
+    canAddBasemaps:
+      entryMenuOffered("plugins", {
+        viewer,
+        capabilities: deploymentCapabilities,
+        menuVisible: isMenuVisible(uiProfile, "plugins"),
+      }) && isPluginVisible(uiProfile, BASEMAP_CONTROL_PLUGIN_ID),
+  });
+
+  const compactLayerList = useDesktopSettingsStore(
+    (s) => s.desktopSettings.layout.compactLayerList,
+  );
   // Same visibility rules the Add Data menu applies (profile, Mac App Store,
-  // and the mobile-only postgres rule); the user agent is stable for the
+  // and the mobile-only database rule); the user agent is stable for the
   // session, so evaluate it once.
   const mobile = useMemo(() => isMobile(), []);
-  const arcgisPrimary = useAppStore((s) => s.primaryRenderer === "arcgis");
+  // PMTiles, raster and Zarr are added through their own panels where those
+  // can mount, so the Add Data group lists their forms only where they cannot.
+  const controlLayerPanels = useAppStore(
+    (s) => rendererCapabilities(s.primaryRenderer).controlLayerPanels,
+  );
   const addDataGroupSources = useMemo(
     () =>
       ADD_DATA_DIALOG_SOURCES.filter(
         (entry) =>
           isDataSourceVisible(uiProfile, entry.id) &&
-          (!["pmtiles", "raster", "zarr"].includes(entry.id) || arcgisPrimary) &&
-          !(entry.id === "postgres" && mobile) &&
+          (!["pmtiles", "raster", "zarr"].includes(entry.id) || !controlLayerPanels) &&
+          !((entry.id === "postgres" || entry.id === "mssql") && mobile) &&
           !masHidesDataSource(entry.id),
       ),
-    [uiProfile, mobile, arcgisPrimary],
+    [uiProfile, mobile, controlLayerPanels],
   );
   const layers = useAppStore((s) => s.layers);
   const layerGroups = useAppStore((s) => s.layerGroups);
   // The 3D globe draws a subset of the layer kinds MapLibre does, so rows it
   // cannot render are flagged while it owns the primary map area (#2217).
+  // eslint-disable-next-line local/no-renderer-kind-checks -- selects the engine's layer support table
   const cesiumPrimary = useAppStore((s) => s.primaryRenderer === "cesium");
   // Likewise the Mapbox engine only compiles native Mapbox sources, so a layer
   // it rejects (a MapLibre custom protocol, deck.gl, COG, ...) is flagged here
   // rather than only reported by the map's error banner once it is visible.
+  // eslint-disable-next-line local/no-renderer-kind-checks -- selects the engine's layer support table
   const mapboxPrimary = useAppStore((s) => s.primaryRenderer === "mapbox");
+  const arcgisScene = useAppStore(
+    (s) =>
+      arcgisSceneMode(
+        s.preferences.map.projection,
+        s.preferences.map.terrainEnabled,
+        normalizeArcgisWkid(s.preferences.map.arcgisWkid) !== undefined,
+      ) !== "2d",
+  );
+  // Same for the ArcGIS view's support table.
+  // eslint-disable-next-line local/no-renderer-kind-checks -- selects the engine's layer support table
+  const arcgisPrimary = useAppStore((s) => s.primaryRenderer === "arcgis");
   // The subset panel draws its extract box on the map surface, so it needs an
   // engine the user can draw on — not merely "not the globe".
   const capabilities = useMapCapabilities(mapControllerRef);
@@ -168,7 +231,7 @@ export function LayerPanel({
   const selectedFeatureCount = useAppStore((s) => s.selectedFeatureIds.length);
   // Select by Location needs a second layer to compare against (see EditMenu).
   const hasTwoSelectableLayers = useAppStore(
-    (s) => s.layers.filter((layer) => (layer.geojson?.features?.length ?? 0) > 0).length >= 2,
+    (s) => s.layers.filter((layer) => getLayerFeatureCount(layer) > 0).length >= 2,
   );
   const identifyLayerId = useAppStore((s) => s.identifyLayerId);
   const basemapVisible = useAppStore((s) => s.basemapVisible);
@@ -176,6 +239,7 @@ export function LayerPanel({
   const applyPlanetaryBasemap = useAppStore((s) => s.applyPlanetaryBasemap);
   const restoreEarthBasemap = useAppStore((s) => s.restoreEarthBasemap);
   const basemapStyleUrl = useAppStore((s) =>
+    // eslint-disable-next-line local/no-renderer-kind-checks -- Mapbox keeps its own persisted style URL
     s.primaryRenderer === "mapbox"
       ? (s.preferences.map.mapboxStyleUrl ?? s.basemapStyleUrl)
       : s.basemapStyleUrl,
@@ -270,6 +334,13 @@ export function LayerPanel({
   // ref starts as null (not `autoCollapse`) so a mount with `autoCollapse`
   // already true reads as a null→true transition and still collapses. Skipped in
   // controlled mode, where the parent (shared rail) owns collapse.
+  // Publish the collapse state for Export as HTML (see layer-panel-collapse).
+  useEffect(() => {
+    setLayersPanelCollapsed(isCollapsed);
+    return () => setLayersPanelCollapsed(false);
+  }, [isCollapsed]);
+  // On a narrow viewport, fold back to the rail when Style opens after us.
+  useSideSheet("layers", isCollapsed, setIsCollapsed);
   const prevAutoCollapse = useRef<boolean | null>(null);
   const collapsedBeforeAuto = useRef(internalCollapsed);
   useEffect(() => {
@@ -285,6 +356,36 @@ export function LayerPanel({
   }, [autoCollapse, internalCollapsed, isControlled]);
   const visibleLayers = useMemo(() => [...layers].reverse(), [layers]);
   const selection = useLayerSelection({ layers, visibleLayers, selectedLayerId, selectLayer });
+  // Delete opens the removal prompt for the selected layer. Bound to the
+  // expanded panel (not the document) so the key only acts while focus is in
+  // the layer list, never on the map, the attribute table or other panels.
+  // React keydowns bubble through portals, so menus and dialogs opened from
+  // the panel are excluded alongside text fields.
+  const handlePanelKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (
+      event.key !== "Delete" ||
+      event.defaultPrevented ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey
+    ) {
+      return;
+    }
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    if (
+      target.closest(
+        '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [role="combobox"], input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]',
+      )
+    ) {
+      return;
+    }
+    const layer = layers.find((candidate) => candidate.id === selectedLayerId);
+    if (!layer || !canEditLayer(layer.id)) return;
+    event.preventDefault();
+    setLayerPendingRemoval(layer);
+  };
   const drag = useLayerDragAndDrop({
     layers,
     visibleLayers,
@@ -293,13 +394,13 @@ export function LayerPanel({
     selectOnlyLayer: selection.selectOnlyLayer,
   });
   const rename = useLayerRename(layers, layerGroups);
-  const refresh = useLayerRefresh({ layers, isCollapsed });
   const actions = useLayerActions({
     mapControllerRef,
     canEditLayer,
     setRefreshStatuses: refresh.setRefreshStatuses,
     clearRefreshStatusTimer: refresh.clearRefreshStatusTimer,
     scheduleStatusClear: refresh.scheduleStatusClear,
+    markMssqlRefreshRequired: refresh.markMssqlRefreshRequired,
     isPluginActive,
     togglePlugin,
   });
@@ -409,8 +510,6 @@ export function LayerPanel({
         moveTargets={groupMoveTargets(group)}
         addDataGroupSources={addDataGroupSources}
         rename={rename}
-        onDragOver={drag.handleGroupHeaderDragOver}
-        onDrop={drag.handleGroupHeaderDrop}
       />
     );
   };
@@ -483,6 +582,7 @@ export function LayerPanel({
     // second in-flow position.
     <aside
       aria-label={t("sharedRail.layers")}
+      onKeyDown={handlePanelKeyDown}
       className="relative grid max-h-[min(24rem,42vh)] supports-[max-height:1dvh]:max-h-[min(24rem,42dvh)] w-full shrink-0 grid-rows-[auto_minmax(0,1fr)] border-b bg-card max-md:absolute max-md:inset-x-0 max-md:top-0 max-md:z-30 max-md:shadow-xl md:max-h-none md:w-[var(--layer-panel-width)] md:border-b-0 md:border-e"
     >
       <div
@@ -519,12 +619,17 @@ export function LayerPanel({
         // legacy iOS property that does nothing on the Android WebView this fix
         // targets.
       >
-        <div className="w-full min-w-0 space-y-1 p-2">
-          {layers.length === 0 && (
-            <p className="px-2 py-4 text-xs text-muted-foreground">
-              {isBeginnerProfile ? t("layers.emptyBeginner") : t("layers.empty")}
-            </p>
-          )}
+        {layers.length === 0 && (
+          <p className="px-4 pb-2 pt-6 text-xs text-muted-foreground">{t(emptyHintKey)}</p>
+        )}
+        {/* Rows, group headers and the Background card are listitems carrying
+            their nesting depth as aria-level. */}
+        <div
+          data-layer-list=""
+          role="list"
+          aria-label={t("sharedRail.layers")}
+          className={`w-full min-w-0 p-2 ${compactLayerList ? "space-y-0.5" : "space-y-1"}`}
+        >
           {visibleLayers.map((layer, displayIndex) => {
             const group = layer.groupId ? groupById.get(layer.groupId) : undefined;
             const groupCollapsed = group?.collapsed ?? false;
@@ -545,12 +650,11 @@ export function LayerPanel({
                     dragged={drag.draggedLayerId === layer.id}
                     dropTarget={drag.dropTargetLayerId === layer.id}
                     draggedDisplayIndex={drag.draggedDisplayIndex}
-                    onDragStart={drag.handleLayerDragStart}
-                    onDragOver={drag.handleLayerDragOver}
-                    onDrop={drag.handleLayerDrop}
-                    onDragEnd={drag.resetDragState}
+                    onPointerDown={drag.handlePointerDown}
+                    onPointerMove={drag.handlePointerMove}
+                    onPointerUp={drag.handlePointerUp}
+                    onPointerCancel={drag.resetDragState}
                     onSelect={selection.handleLayerSelection}
-                    selectOnlyLayer={selection.selectOnlyLayer}
                     editing={rename.editingLayerId === layer.id}
                     editingName={rename.editingName}
                     setEditingName={rename.setEditingName}
@@ -564,6 +668,7 @@ export function LayerPanel({
                     cesiumPrimary={cesiumPrimary}
                     mapboxPrimary={mapboxPrimary}
                     arcgisPrimary={arcgisPrimary}
+                    arcgisScene={arcgisScene}
                     deckOverlay={capabilities.deckOverlay}
                     canEditLayer={canEditLayer}
                     onOpenMetadata={metadata.openMetadata}
@@ -588,6 +693,11 @@ export function LayerPanel({
           />
         </div>
       </ScrollArea>
+      <AppControlsPanel
+        mapControllerRef={mapControllerRef}
+        editable
+        className="max-h-[min(22rem,42vh)] overflow-y-auto"
+      />
       <Separator />
       <LayerPanelPlaceSearch mapControllerRef={mapControllerRef} />
       <BasemapPickerDialog open={basemapPickerOpen} onOpenChange={setBasemapPickerOpen} />
@@ -602,7 +712,10 @@ export function LayerPanel({
         setRefreshInterval={refresh.setRefreshInterval}
         setRefreshFailurePolicy={refresh.setRefreshFailurePolicy}
       />
-      <LayerMetadataDialog metadata={metadata} />
+      <LayerMetadataDialog
+        metadata={metadata}
+        getMap={() => mapControllerRef.current?.getMap() ?? undefined}
+      />
       <RemoveLayerDialog layer={layerPendingRemoval} onClose={() => setLayerPendingRemoval(null)} />
       <PasteStyleDialog
         open={pasteStyleLayerId !== null}

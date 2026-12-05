@@ -1,4 +1,4 @@
-import { useAppStore } from "@geolibre/core";
+import { shouldZoomToNewLayers, useAppStore } from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
 import { fetchMlStatus, mlSegment, type MlSegmentMode, type MlStatus } from "@geolibre/processing";
 import {
@@ -26,6 +26,7 @@ import type { FeatureCollection } from "geojson";
 import { useCallback, useEffect, useRef, useState, type ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 import { IS_MAS_BUILD } from "../../lib/build-flags";
+import { uniqueLayerName } from "../../lib/unique-layer-name";
 import { isTauri, openLocalDataFileWithFallback } from "../../lib/tauri-io";
 import { startGeoLibreSidecar } from "../../lib/sidecar";
 import { UPDATE_URL } from "../../lib/updates";
@@ -186,13 +187,15 @@ export function SegmentationDialog({ mapControllerRef }: SegmentationDialogProps
         setResultMessage(t("segmentation.noObjects"));
         return;
       }
-      const name =
+      const name = uniqueLayerName(
         mode === "text"
           ? t("segmentation.layerName", { prompt: prompt.trim() })
-          : t("segmentation.layerNameDefault");
+          : t("segmentation.layerNameDefault"),
+        useAppStore.getState().layers,
+      );
       const layerId = addGeoJsonLayer(name, fc);
       const layer = useAppStore.getState().layers.find((item) => item.id === layerId);
-      if (layer) mapControllerRef.current?.fitLayer(layer);
+      if (layer && shouldZoomToNewLayers()) mapControllerRef.current?.fitLayer(layer);
       setResultMessage(t("segmentation.added", { count: features.length, name }));
     } catch (err) {
       setError(err instanceof Error ? err.message : t("segmentation.error.failed"));

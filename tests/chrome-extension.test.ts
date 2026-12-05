@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { parseHTML } from "linkedom";
+import {
+  loadBaseUrl,
+  normalizeBaseUrl,
+  resetBaseUrl,
+  saveBaseUrl,
+} from "../extensions/geolibre-chrome/base-url-settings.mjs";
 import { scanDocumentForDatasets } from "../extensions/geolibre-chrome/scanner.mjs";
 import {
   classifyServiceRequest,
@@ -8,7 +14,32 @@ import {
   collectServiceCandidates,
   mergeServiceCandidates,
 } from "../extensions/geolibre-chrome/service-scanner.mjs";
-import { buildGeoLibreUrl } from "../extensions/geolibre-chrome/url-builder.mjs";
+import { buildGeoLibreUrl, GEOLIBRE_WEB_URL } from "../extensions/geolibre-chrome/url-builder.mjs";
+
+/** A minimal in-memory stand-in for chrome.storage.sync, scoped to one test. */
+function withStorage(run: () => unknown) {
+  const store: Record<string, unknown> = {};
+  const chromeStub = {
+    storage: {
+      sync: {
+        async get(key: string) {
+          return Object.hasOwn(store, key) ? { [key]: store[key] } : {};
+        },
+        async set(values: Record<string, unknown>) {
+          Object.assign(store, values);
+        },
+        async remove(key: string) {
+          delete store[key];
+        },
+      },
+    },
+  };
+  const previous = (globalThis as { chrome?: unknown }).chrome;
+  Object.assign(globalThis, { chrome: chromeStub });
+  return Promise.resolve(run()).finally(() => {
+    Object.assign(globalThis, { chrome: previous });
+  });
+}
 
 function scan(html: string, url = "https://catalog.example.com/page/") {
   const { document } = parseHTML(html);
@@ -416,16 +447,17 @@ describe("GeoLibre Chrome extension URL builder", () => {
     assert.throws(() => buildGeoLibreUrl([{ url: "file:///tmp/roads.geojson" }]), /HTTP or HTTPS/);
   });
 
-  it("tells a mixed selection apart from two services", () => {
+  it("keeps the single-link compatibility helper on the multiple-launch path", () => {
     const service = { url: "https://maps.example.com/wms", format: "WMS" };
-    assert.throws(
-      () => buildGeoLibreUrl([service, { url: "https://maps.example.com/wfs", format: "WFS" }]),
-      /one map service at a time/,
+    const twoServices = new URL(
+      buildGeoLibreUrl([service, { url: "https://maps.example.com/wfs", format: "WFS" }]),
     );
-    assert.throws(
-      () => buildGeoLibreUrl([service, { url: "https://data.example.com/roads.geojson" }]),
-      /cannot be opened together with other data/,
+    assert.equal(twoServices.searchParams.get("serviceUrl"), service.url);
+    const mixed = new URL(
+      buildGeoLibreUrl([service, { url: "https://data.example.com/roads.geojson" }]),
     );
+    assert.equal(mixed.searchParams.get("serviceUrl"), service.url);
+    assert.equal(mixed.searchParams.get("data"), "https://data.example.com/roads.geojson");
   });
 
   it("routes detected services to the matching prefilled Add Data dialog", () => {
@@ -464,6 +496,56 @@ describe("GeoLibre Chrome extension URL builder", () => {
     );
     assert.equal(bare.searchParams.has("serviceLayer"), false);
     assert.equal(bare.searchParams.has("serviceStyle"), false);
+  });
+});
+
+describe("GeoLibre Chrome extension base URL settings", () => {
+  it("falls back to the default base URL when storage is empty", async () => {
+    await withStorage(async () => {
+      assert.equal(await loadBaseUrl(), GEOLIBRE_WEB_URL);
+    });
+  });
+
+  it("uses the stored base URL once one is saved", async () => {
+    await withStorage(async () => {
+      await saveBaseUrl("https://geolibre.example.com");
+      assert.equal(await loadBaseUrl(), "https://geolibre.example.com/");
+    });
+  });
+
+  it("reverts to the default after a reset", async () => {
+    await withStorage(async () => {
+      await saveBaseUrl("https://geolibre.example.com");
+      await resetBaseUrl();
+      assert.equal(await loadBaseUrl(), GEOLIBRE_WEB_URL);
+    });
+  });
+
+  it("normalizes a missing trailing slash but leaves one already there alone", () => {
+    assert.equal(normalizeBaseUrl("https://geolibre.example.com"), "https://geolibre.example.com/");
+    assert.equal(
+      normalizeBaseUrl("https://geolibre.example.com/"),
+      "https://geolibre.example.com/",
+    );
+    assert.equal(
+      normalizeBaseUrl("  https://geolibre.example.com  "),
+      "https://geolibre.example.com/",
+    );
+  });
+
+  it("stores the normalized form, including a subpath", async () => {
+    await withStorage(async () => {
+      const saved = await saveBaseUrl("https://example.com/geolibre");
+      assert.equal(saved, "https://example.com/geolibre/");
+      assert.equal(await loadBaseUrl(), "https://example.com/geolibre/");
+    });
+  });
+
+  it("rejects a non-HTTP(S) or unparsable base URL", async () => {
+    await withStorage(async () => {
+      await assert.rejects(() => saveBaseUrl("ftp://example.com"), /http/);
+      await assert.rejects(() => saveBaseUrl("not a url"), /valid URL/);
+    });
   });
 });
 
@@ -815,5 +897,50 @@ describe("GeoLibre Chrome extension request history", () => {
         `https://maps.example.com/wms?SERVICE=WMS&REQUEST=GetMap&LAYERS=l${index}`,
     );
     assert.equal(collectServiceCandidates(urls).length, 100);
+  });
+
+  it("rejects non-http(s) baseUrl and bounds recursive ?data= unpacking", () => {
+    assert.throws(
+      () =>
+        buildGeoLibreUrl(
+          [{ url: "https://example.com/a.geojson", format: "GeoJSON" }],
+          "javascript:alert(1)",
+        ),
+      /http:\/\/ or https:\/\//,
+    );
+    const built = buildGeoLibreUrl(
+      [{ url: "https://example.com/a.geojson", format: "GeoJSON" }],
+      "https://web.geolibre.app/#old-hash",
+    );
+    assert.ok(!built.includes("#old-hash"));
+
+    // Beyond-limit nested GeoLibre deep link must stop without throwing and return no datasets.
+    let tooDeep = "https://example.com/leaf.geojson";
+    for (let i = 0; i < 12; i += 1) {
+      tooDeep = `https://web.geolibre.app/?data=${encodeURIComponent(tooDeep)}`;
+    }
+    assert.deepEqual(scan(`<a href="${tooDeep}">nested</a>`, "https://example.com/"), []);
+
+    // Within-limit nesting still unpacks to its leaf dataset.
+    const withinLimit = `https://web.geolibre.app/?data=${encodeURIComponent(
+      `https://web.geolibre.app/?data=${encodeURIComponent("https://example.com/leaf.geojson")}`,
+    )}`;
+    assert.deepEqual(
+      scan(`<a href="${withinLimit}">ok</a>`, "https://example.com/").map((d) => d.url),
+      ["https://example.com/leaf.geojson"],
+    );
+
+    // Deep-first then shallow-second occurrence of the same deep link still expands the shallow one.
+    const t = `https://web.geolibre.app/?data=${encodeURIComponent("https://example.com/shallow-leaf.geojson")}`;
+    const s = `https://web.geolibre.app/?data=${encodeURIComponent(t)}`;
+    const b = `https://web.geolibre.app/?data=${encodeURIComponent(s)}`;
+    const a = `https://web.geolibre.app/?data=${encodeURIComponent(b)}`;
+    const rootDeep = `https://web.geolibre.app/?data=${encodeURIComponent(a)}`;
+    assert.deepEqual(
+      scan(`<a href="${rootDeep}">deep</a><a href="${s}">shallow</a>`, "https://example.com/").map(
+        (d) => d.url,
+      ),
+      ["https://example.com/shallow-leaf.geojson"],
+    );
   });
 });

@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { beforeEach, describe, it } from "node:test";
-import { DEFAULT_LAYER_STYLE, type GeoLibreLayer } from "../packages/core/src/types";
+import { useAppStore } from "@geolibre/core";
+import {
+  DEFAULT_LAYER_STYLE,
+  type GeoLibreLayer,
+  type LayerStyle,
+} from "../packages/core/src/types";
 import { CesiumLayerSync, isCesiumSupportedLayerType } from "../packages/map/src/cesium-layer-sync";
+import { labelBaseColors } from "../packages/map/src/cesium-labels";
 
 // Verifies the store → Cesium reconciler against a fake Cesium namespace + viewer
 // (the real engine never loads here — its import in the module is type-only). It
@@ -27,6 +33,8 @@ function makeFakes() {
     geojsonLoads: [] as { data: unknown; options: Record<string, unknown> }[],
     tilesetUrls: [] as unknown[],
     cameraListeners: [] as (() => void)[],
+    moveEndListeners: [] as (() => void)[],
+    changedListeners: [] as (() => void)[],
     suspendEventsCount: 0,
     resumeEventsCount: 0,
   };
@@ -36,8 +44,8 @@ function makeFakes() {
       currentTime: { dayNumber: 0, secondsOfDay: 0 },
     },
     camera: {
-      moveEnd: mkEvent(calls.cameraListeners),
-      changed: mkEvent(calls.cameraListeners),
+      moveEnd: mkEvent(calls.cameraListeners, calls.moveEndListeners),
+      changed: mkEvent(calls.cameraListeners, calls.changedListeners),
     },
     scene: {
       canvas: { clientWidth: 800, clientHeight: 600, width: 800, height: 600 },
@@ -188,7 +196,7 @@ function makeFakes() {
                     {
                       properties: {
                         ...(features[0]?.properties ?? {}),
-                        __geolibre_cesium_feature_index: { getValue: () => 0 },
+                        __geolibre_cesium_feature_index: { getValue: (): number => 0 },
                       },
                       polygon: polygonFor(features[0]),
                       show: true,
@@ -196,7 +204,7 @@ function makeFakes() {
                     {
                       properties: {
                         ...(features[0]?.properties ?? {}),
-                        __geolibre_cesium_feature_index: { getValue: () => 0 },
+                        __geolibre_cesium_feature_index: { getValue: (): number => 0 },
                       },
                       polyline: { material: options.stroke },
                       show: true,
@@ -204,7 +212,7 @@ function makeFakes() {
                     {
                       properties: {
                         ...(features[0]?.properties ?? {}),
-                        __geolibre_cesium_feature_index: { getValue: () => 0 },
+                        __geolibre_cesium_feature_index: { getValue: (): number => 0 },
                       },
                       billboard: { color: undefined },
                       show: true,
@@ -212,7 +220,7 @@ function makeFakes() {
                     {
                       properties: {
                         ...(features[0]?.properties ?? {}),
-                        __geolibre_cesium_feature_index: { getValue: () => 0 },
+                        __geolibre_cesium_feature_index: { getValue: (): number => 0 },
                       },
                       label: {},
                       show: true,
@@ -265,6 +273,34 @@ function makeFakes() {
     Cesium3DTileStyle: class {
       constructor(public spec: unknown) {}
     },
+    // Just enough geodesy for the tileset altitude offset: a "cartesian" is
+    // the (lon, lat, height) it was made from, so a translation reads back as
+    // the height difference.
+    Cartographic: {
+      fromCartesian: () => ({ longitude: 0.1, latitude: 0.9, height: 0 }),
+    },
+    Cartesian3: Object.assign(
+      class {
+        constructor(
+          public x = 0,
+          public y = 0,
+          public z = 0,
+        ) {}
+      },
+      {
+        fromRadians: (x: number, y: number, z = 0) => ({ x, y, z }),
+        subtract: (
+          a: { x: number; y: number; z: number },
+          b: { x: number; y: number; z: number },
+          out: { x: number; y: number; z: number },
+        ) => Object.assign(out, { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }),
+      },
+    ),
+    Matrix4: {
+      IDENTITY: { identity: true },
+      clone: (m: object) => ({ ...m }),
+      fromTranslation: (translation: unknown) => ({ translation }),
+    },
     Color: {
       fromCssColorString: (css: string) => ({
         css,
@@ -285,7 +321,9 @@ function makeFakes() {
   return { calls, viewer, Cesium, flush };
 }
 
-function mkLayer(over: Partial<GeoLibreLayer>): GeoLibreLayer {
+type LayerPatch = Omit<Partial<GeoLibreLayer>, "style"> & { style?: Partial<LayerStyle> };
+
+function mkLayer(over: LayerPatch): GeoLibreLayer {
   return {
     id: "l1",
     name: "layer",
@@ -293,10 +331,10 @@ function mkLayer(over: Partial<GeoLibreLayer>): GeoLibreLayer {
     source: {},
     visible: true,
     opacity: 1,
-    style: {},
     metadata: {},
     ...over,
-  } as GeoLibreLayer;
+    style: { ...DEFAULT_LAYER_STYLE, ...over.style },
+  };
 }
 
 /** A one-polygon GeoJSON layer, the shape the render-status tests need. */
@@ -330,15 +368,17 @@ function mkPolygonLayer(id: string, name: string): GeoLibreLayer {
   });
 }
 
-/** A minimal Cesium `Event` stand-in that records its listeners in `bag`. */
-function mkEvent(bag: (() => void)[]) {
+/** A minimal Cesium `Event` stand-in that records its listeners in each of `bags`. */
+function mkEvent(...bags: (() => void)[][]) {
   return {
     addEventListener: (fn: () => void) => {
-      bag.push(fn);
+      for (const bag of bags) bag.push(fn);
     },
     removeEventListener: (fn: () => void) => {
-      const i = bag.indexOf(fn);
-      if (i >= 0) bag.splice(i, 1);
+      for (const bag of bags) {
+        const i = bag.indexOf(fn);
+        if (i >= 0) bag.splice(i, 1);
+      }
     },
   };
 }
@@ -350,8 +390,8 @@ function newSync(
 ) {
   // The fakes stand in for the Cesium namespace + Viewer (cast through unknown).
   return new CesiumLayerSync(
-    f.Cesium as unknown as typeof import("cesium"),
-    f.viewer as unknown as import("cesium").Viewer,
+    f.Cesium as unknown as ConstructorParameters<typeof CesiumLayerSync>[0],
+    f.viewer as unknown as ConstructorParameters<typeof CesiumLayerSync>[1],
     readZoom,
     deps,
   );
@@ -373,6 +413,20 @@ describe("CesiumLayerSync", () => {
     assert.notEqual(f.calls.geojsonLoads[0].data, fc);
     assert.deepEqual(fc, { type: "FeatureCollection", features: [{}] });
     assert.equal(f.calls.geojsonLoads[0].options.clampToGround, true);
+    assert.equal(f.calls.dataSourcesAdded.length, 1);
+  });
+
+  it("drops a legacy crs member Cesium cannot parse (#3476)", async () => {
+    const sync = newSync(f);
+    // GDAL writes CRS84 as `urn:ogc:def:crs:OGC::CRS84`, a spelling Cesium's
+    // GeoJsonDataSource rejects with "Unknown crs name".
+    const crs = { type: "name", properties: { name: "urn:ogc:def:crs:OGC::CRS84" } };
+    const fc = { type: "FeatureCollection", crs, features: [{}] };
+    sync.sync([mkLayer({ type: "geojson", geojson: fc as never, visible: true })]);
+    await f.flush();
+    assert.equal(f.calls.geojsonLoads.length, 1);
+    assert.equal("crs" in (f.calls.geojsonLoads[0].data as object), false);
+    assert.equal(fc.crs, crs, "the layer's own GeoJSON is not mutated");
     assert.equal(f.calls.dataSourcesAdded.length, 1);
   });
 
@@ -462,6 +516,35 @@ describe("CesiumLayerSync", () => {
 
     assert.equal(f.calls.geojsonLoads.length, 0);
     assert.equal(isCesiumSupportedLayerType(layer), false);
+  });
+
+  it("draws a deck.gl viz record through the GeoJSON path without reloading on opacity", async () => {
+    const sync = newSync(f);
+    const viz = mkLayer({
+      id: "viz",
+      type: "deckgl-viz",
+      source: { type: "deckgl-viz", data: [[-74, 40.7]] },
+      metadata: {
+        sourceKind: "deckgl-viz",
+        externalDeckLayer: true,
+        vizConfig: {
+          layerKind: "scatterplot",
+          format: "json-array",
+          fieldMapping: { lng: 0, lat: 1 },
+          style: { color: "#3b82f6", radius: 40 },
+        },
+      },
+    });
+
+    sync.sync([viz]);
+    await f.flush();
+    assert.equal(f.calls.geojsonLoads.length, 1);
+    assert.equal(f.calls.dataSourcesAdded.length, 1);
+
+    sync.sync([{ ...viz, opacity: 0.4 }]);
+    await f.flush();
+    assert.equal(f.calls.geojsonLoads.length, 1, "an opacity change reuses the data source");
+    assert.deepEqual(sync.getRenderStatus().errors, []);
   });
 
   it("keeps ArcGIS vector tiles without a FeatureCollection marked 2D-only", () => {
@@ -602,6 +685,42 @@ describe("CesiumLayerSync", () => {
     assert.ok(Math.abs(label.outlineColor.value.alpha - 0.5) < 1e-9);
   });
 
+  it("fades a data-defined label opacity with a story fade", async () => {
+    const sync = newSync(f);
+    const fc = { type: "FeatureCollection", features: [{}] };
+    sync.sync([
+      mkLayer({
+        id: "fade",
+        type: "geojson",
+        geojson: fc as never,
+        opacity: 0.5,
+        style: { labels: { ...DEFAULT_LAYER_STYLE.labels } },
+      }),
+    ]);
+    await f.flush();
+    const ds = f.calls.dataSourcesAdded[0] as {
+      entities: { values: Array<{ label?: { fillColor: { value: { alpha: number } } } }> };
+    };
+    const entity = ds.entities.values[3];
+    const opaque = (css: string) => ({
+      alpha: 1,
+      withAlpha: (alpha: number) => ({ css, alpha }),
+    });
+    // As the labeler records a label with a data-defined opacity of 0.8.
+    labelBaseColors.set(entity as never, {
+      fill: opaque("#f00") as never,
+      outline: opaque("#fff") as never,
+      opacity: 0.8,
+    });
+    // Halfway from the layer's 0.5 down: the override fades by the same half.
+    sync.setStoryLayerOpacity("fade", 0.25);
+    assert.ok(Math.abs(entity.label!.fillColor.value.alpha - 0.4) < 1e-9);
+    sync.setStoryLayerOpacity("fade", 0);
+    assert.equal(entity.label!.fillColor.value.alpha, 0, "a fade to 0 hides it");
+    sync.restoreStoryLayerStyles();
+    assert.ok(Math.abs(entity.label!.fillColor.value.alpha - 0.8) < 1e-9);
+  });
+
   it("renders xyz/raster tiles as an imagery layer with opacity + visibility", () => {
     const sync = newSync(f);
     sync.sync([
@@ -667,6 +786,24 @@ describe("CesiumLayerSync", () => {
     sync.sync([{ ...base, metadata: { bounds: [0, 0, 2, 2] } }]);
     assert.equal(f.calls.urlProviders.length, 1);
     assert.equal(f.calls.imageryRemoved.length, 0);
+  });
+
+  it("draws a wms record whose tile is an ArcGIS REST export from that template", () => {
+    // Earthdata GIS records an ImageServer as `source.url`; GetMap against it
+    // returns no image, so the exportImage template is what draws.
+    const sync = newSync(f);
+    const tile =
+      "https://gis.example/rest/services/X/ImageServer/exportImage?bbox={bbox-epsg-3857}&bboxSR=3857&f=image";
+    sync.sync([
+      mkLayer({
+        id: "img",
+        type: "wms",
+        source: { url: "https://gis.example/rest/services/X/ImageServer", tiles: [tile] },
+      }),
+    ]);
+    assert.equal(f.calls.wmsProviders.length, 0);
+    assert.equal(f.calls.urlProviders.length, 1);
+    assert.equal(String(f.calls.urlProviders[0].url), tile);
   });
 
   it("treats a wms layer with only a service url as globe-supported", () => {
@@ -758,6 +895,38 @@ describe("CesiumLayerSync", () => {
     assert.equal(tileset.style, undefined);
   });
 
+  it("moves a loaded tileset in place when its altitude offset changes", async () => {
+    const sync = newSync(f);
+    const layer = mkLayer({
+      id: "t",
+      type: "3d-tiles",
+      source: { url: "https://tiles/root.json", altitudeOffset: -43.5 },
+    });
+    sync.sync([layer]);
+    await f.flush();
+    const tileset = f.calls.primitivesAdded[0] as { modelMatrix: unknown };
+    const height = () => (tileset.modelMatrix as { translation: { z: number } }).translation.z;
+    assert.equal(height(), -43.5);
+
+    // The Style panel's height field (#3107): no reload, just a new matrix.
+    sync.sync([{ ...layer, source: { ...layer.source, altitudeOffset: 12 } }]);
+    assert.equal(f.calls.tilesetUrls.length, 1, "the tileset is not rebuilt");
+    assert.equal(f.calls.primitivesAdded.length, 1);
+    assert.equal(height(), 12);
+
+    // Back to zero restores the identity rather than leaving the last offset.
+    sync.sync([{ ...layer, source: { ...layer.source, altitudeOffset: 0 } }]);
+    assert.deepEqual(tileset.modelMatrix, { identity: true });
+    assert.equal(f.calls.tilesetUrls.length, 1);
+  });
+
+  it("leaves a tileset's model matrix alone when it has no altitude offset", async () => {
+    const sync = newSync(f);
+    sync.sync([mkLayer({ id: "t", type: "3d-tiles", source: { url: "https://tiles/root.json" } })]);
+    await f.flush();
+    assert.equal((f.calls.primitivesAdded[0] as { modelMatrix: unknown }).modelMatrix, null);
+  });
+
   it("fades a tileset with the layer opacity without tinting it", async () => {
     const sync = newSync(f);
     sync.sync([
@@ -824,6 +993,34 @@ describe("CesiumLayerSync", () => {
     assert.equal(resource.opts.headers["X-GOOG-API-KEY"], "test-key");
   });
 
+  it("refuses to send 3D Tiles request headers over plaintext, including child tiles", async () => {
+    const sync = newSync(f);
+    const tiles = (id: string, url: string) =>
+      mkLayer({
+        id,
+        type: "3d-tiles",
+        source: { url, requestHeaders: { Authorization: "Bearer t" } },
+      });
+    sync.sync([
+      tiles("plain", "http://tiles.example/tileset.json"),
+      tiles("secure", "https://tiles.example/tileset.json"),
+    ]);
+    await f.flush();
+    assert.equal(f.calls.tilesetUrls.length, 1);
+    const resource = f.calls.tilesetUrls[0] as {
+      opts: { url: string; proxy: { getURL(url: string): string } };
+    };
+    assert.equal(resource.opts.url, "https://tiles.example/tileset.json");
+    // Cesium applies the proxy to every derived request, child tiles included.
+    const { proxy } = resource.opts;
+    assert.equal(proxy.getURL("https://cdn.example/a.b3dm"), "https://cdn.example/a.b3dm");
+    assert.equal(
+      proxy.getURL("data:application/octet-stream;base64,AA=="),
+      "data:application/octet-stream;base64,AA==",
+    );
+    assert.throws(() => proxy.getURL("http://cdn.example/a.b3dm"));
+  });
+
   it("updates visibility in place without recreating the imagery layer", () => {
     const sync = newSync(f);
     const base = mkLayer({
@@ -871,6 +1068,28 @@ describe("CesiumLayerSync", () => {
     sync.sync([mkLayer({ id: "x", type: "xyz", source: { tiles: ["u/{z}/{x}/{y}"] } })]);
     sync.sync([]);
     assert.equal(f.calls.imageryRemoved.length, 1);
+  });
+
+  it("reads a raster record's Esri-style tile template from source.url", async () => {
+    // The Esri Wayback control mirrors its release as a raster record whose
+    // `source.url` is a `{level}/{row}/{col}` template, as ArcGIS reads it.
+    const sync = newSync(f);
+    sync.sync([
+      mkLayer({
+        id: "wayback",
+        type: "raster",
+        source: {
+          type: "raster",
+          url: "https://wayback.example/tile/10/{level}/{row}/{col}",
+        },
+      }),
+    ]);
+    await f.flush();
+    assert.equal(f.calls.urlProviders.length, 1);
+    assert.equal(
+      String(f.calls.urlProviders[0].url),
+      "https://wayback.example/tile/10/{z}/{y}/{x}",
+    );
   });
 
   it("renders an arcgis MapServer layer via ArcGisMapServerImageryProvider.fromUrl", async () => {
@@ -927,6 +1146,46 @@ describe("CesiumLayerSync", () => {
     };
     assert.equal(res.opts.url, "https://secure.arcgis/MapServer");
     assert.equal(res.opts.headers["Authorization"], "Bearer token123");
+  });
+
+  it("rebuilds a layer when a variable its header references changes", async () => {
+    const initial = useAppStore.getState().preferences;
+    const setToken = (value: string) =>
+      useAppStore.setState({
+        preferences: {
+          ...initial,
+          environmentVariables: [{ key: "ARC_TOKEN", value, enabled: true, secret: false }],
+        },
+      });
+    setToken("first");
+    const sync = newSync(f);
+    try {
+      sync.sync([
+        mkLayer({
+          id: "arc",
+          type: "raster",
+          sourcePath: "https://secure.arcgis/MapServer",
+          source: {
+            tiles: ["https://secure.arcgis/MapServer/export"],
+            requestHeaders: { Authorization: "Bearer ${ARC_TOKEN}" },
+          },
+          metadata: { sourceKind: "arcgis-map-service" },
+        }),
+      ]);
+      await f.flush();
+      setToken("second");
+      await f.flush();
+      const headers = f.calls.arcgisProviders.map(
+        (provider) =>
+          (provider.url as { opts: { headers: Record<string, string> } }).opts.headers[
+            "Authorization"
+          ],
+      );
+      assert.deepEqual(headers, ["Bearer first", "Bearer second"]);
+    } finally {
+      sync.destroy();
+      useAppStore.setState({ preferences: initial });
+    }
   });
 
   it("reads the arcgis token off the pre-built export tile url", async () => {
@@ -1512,13 +1771,205 @@ describe("CesiumLayerSync", () => {
     assert.ok(ds, "dataSource should be added");
     const poly = ds.entities.values[0]?.polygon;
     assert.ok(poly, "polygon should be present");
-    // height = 10 * 2 + 5 = 25
-    assert.equal(poly.extrudedHeight.value, 25);
+    // As on the 2D map the height is the roof altitude: 10 * 2 = 20, above
+    // the 5 m base (not 10 * 2 + 5).
+    assert.equal(poly.extrudedHeight.value, 20);
     assert.equal(poly.height.value, 5);
     assert.equal(poly.heightReference.value, 2);
     assert.equal(poly.extrudedHeightReference.value, 2);
     assert.equal(poly.material.color.css, "#ff0000");
     assert.equal(poly.material.color.alpha, 0.9);
+  });
+
+  it("scales the height property when the height expression throws", async () => {
+    const sync = newSync(f);
+    const layer = mkLayer({
+      id: "throwing-height",
+      type: "geojson",
+      geojson: {
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            id: "b1",
+            // `to-number` of "abc" throws at evaluation time.
+            properties: { height: 10, label: "abc" },
+            geometry: {
+              type: "Polygon",
+              coordinates: [
+                [
+                  [0, 0],
+                  [1, 0],
+                  [1, 1],
+                  [0, 0],
+                ],
+              ],
+            },
+          },
+        ],
+      },
+      style: {
+        extrusionEnabled: true,
+        extrusionHeightProperty: "height",
+        extrusionHeightScale: 2,
+        extrusionAdvancedStyleEnabled: true,
+        extrusionHeightExpression: '["to-number", ["get", "label"]]',
+      },
+    });
+
+    sync.sync([layer]);
+    await f.flush();
+
+    const ds = f.calls.dataSourcesAdded[0] as {
+      entities: { values: Array<{ polygon: { extrudedHeight: { value: number } } }> };
+    };
+    assert.equal(ds.entities.values[0].polygon.extrudedHeight.value, 20);
+  });
+
+  it("puts each roof a floor height above its base", async () => {
+    const sync = newSync(f);
+    const floor = (id: string, level: number) => ({
+      type: "Feature" as const,
+      id,
+      properties: { level, height: 99 },
+      geometry: {
+        type: "Polygon" as const,
+        coordinates: [
+          [
+            [0, 0],
+            [1, 0],
+            [1, 1],
+            [0, 0],
+          ],
+        ],
+      },
+    });
+    const layer = mkLayer({
+      id: "floor-height",
+      type: "geojson",
+      geojson: { type: "FeatureCollection", features: [floor("b", -1), floor("f1", 1)] },
+      style: {
+        extrusionEnabled: true,
+        extrusionHeightProperty: "height",
+        extrusionBase: 2,
+        extrusionBaseProperty: "level",
+        extrusionBaseScale: 5,
+        extrusionFloorHeight: 4,
+      },
+    });
+
+    sync.sync([layer]);
+    await f.flush();
+
+    const ds = f.calls.dataSourcesAdded[0] as {
+      entities: {
+        values: Array<{
+          polygon: { extrudedHeight: { value: number }; height: { value: number } };
+        }>;
+      };
+    };
+    assert.deepEqual(
+      ds.entities.values.map((e) => [e.polygon.height.value, e.polygon.extrudedHeight.value]),
+      [
+        [0, 4],
+        [7, 11],
+      ],
+    );
+  });
+
+  it("falls back to the flat base when the base expression throws", async () => {
+    const sync = newSync(f);
+    const layer = mkLayer({
+      id: "throwing-base",
+      type: "geojson",
+      geojson: {
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            id: "b1",
+            properties: { height: 20, level: "mezzanine" },
+            geometry: {
+              type: "Polygon",
+              coordinates: [
+                [
+                  [0, 0],
+                  [1, 0],
+                  [1, 1],
+                  [0, 0],
+                ],
+              ],
+            },
+          },
+        ],
+      },
+      style: {
+        extrusionEnabled: true,
+        extrusionHeightProperty: "height",
+        extrusionBase: 4,
+        extrusionAdvancedStyleEnabled: true,
+        // `to-number` of "mezzanine" throws at evaluation time.
+        extrusionBaseExpression: '["*", ["to-number", ["get", "level"]], 3]',
+      },
+    });
+
+    sync.sync([layer]);
+    await f.flush();
+
+    const ds = f.calls.dataSourcesAdded[0] as {
+      entities: { values: Array<{ polygon: { height: { value: number } } }> };
+    };
+    assert.equal(ds.entities.values[0].polygon.height.value, 4);
+  });
+
+  it("stacks floors from a data-driven extrusion base", async () => {
+    const sync = newSync(f);
+    const floor = (id: string, level: number) => ({
+      type: "Feature" as const,
+      id,
+      properties: { level, top: level * 3.5 + 3 },
+      geometry: {
+        type: "Polygon" as const,
+        coordinates: [
+          [
+            [0, 0],
+            [1, 0],
+            [1, 1],
+            [0, 0],
+          ],
+        ],
+      },
+    });
+    const layer = mkLayer({
+      id: "floors",
+      type: "geojson",
+      geojson: { type: "FeatureCollection", features: [floor("f0", 0), floor("f2", 2)] },
+      style: {
+        extrusionEnabled: true,
+        extrusionHeightProperty: "top",
+        extrusionBaseProperty: "level",
+        extrusionBaseScale: 3.5,
+      },
+    });
+
+    sync.sync([layer]);
+    await f.flush();
+
+    const ds = f.calls.dataSourcesAdded[0] as {
+      entities: {
+        values: Array<{
+          polygon: { extrudedHeight: { value: number }; height: { value: number } };
+        }>;
+      };
+    };
+    const polys = ds.entities.values.map((entity) => entity.polygon);
+    assert.deepEqual(
+      polys.map((p) => [p.height.value, p.extrudedHeight.value]),
+      [
+        [0, 3],
+        [7, 10],
+      ],
+    );
   });
 
   it("evaluates advanced extrusion expressions for height and color", async () => {
@@ -1844,7 +2295,12 @@ describe("CesiumLayerSync", () => {
     // The extrusion path likewise skips height/heightReference on it and, since
     // Cesium reads extrudedHeight as an absolute altitude there, lifts the roof
     // above the ring's own height (100 m + 10 m) rather than extruding down to 10 m.
-    sync.sync([{ ...layer, style: { extrusionEnabled: true, extrusionHeightProperty: "height" } }]);
+    sync.sync([
+      {
+        ...layer,
+        style: { ...layer.style, extrusionEnabled: true, extrusionHeightProperty: "height" },
+      },
+    ]);
     await f.flush();
     const extruded = f.calls.dataSourcesAdded[1] as {
       entities: {
@@ -1864,6 +2320,476 @@ describe("CesiumLayerSync", () => {
     assert.equal(ext.height, undefined);
     assert.equal(ext.heightReference, undefined);
     assert.equal(ext.extrudedHeightReference, undefined);
+  });
+
+  it("lifts the vertices of a Z polygon by the extrusion base (#3346)", async () => {
+    // A "cartesian" here is the (lon, lat, height) it came from, and the fake
+    // GeoJsonDataSource gives the polygon its ring as that hierarchy.
+    const cesium = f.Cesium as unknown as Record<string, unknown>;
+    cesium.Cartographic = {
+      fromCartesian: (p: { x: number; y: number; z: number }) => ({
+        longitude: p.x,
+        latitude: p.y,
+        height: p.z,
+      }),
+    };
+    cesium.PolygonHierarchy = class {
+      constructor(
+        public positions: unknown[],
+        public holes: unknown[] = [],
+      ) {}
+    };
+    const load = f.Cesium.GeoJsonDataSource.load;
+    f.Cesium.GeoJsonDataSource.load = async (data, options) => {
+      const ds = await load(data, options);
+      for (const entity of ds.entities.values as Array<{ polygon?: Record<string, unknown> }>) {
+        if (entity.polygon?.perPositionHeight) {
+          entity.polygon.hierarchy = {
+            getValue: () => ({
+              positions: [
+                { x: 0, y: 0, z: 100 },
+                { x: 1, y: 0, z: 100 },
+                { x: 1, y: 1, z: 100 },
+              ],
+              holes: [{ positions: [{ x: 0.5, y: 0.2, z: 100 }], holes: [] }],
+            }),
+          };
+        }
+      }
+      return ds;
+    };
+    const sync = newSync(f);
+    const zRing = [
+      [0, 0, 100],
+      [1, 0, 100],
+      [1, 1, 100],
+      [0, 0, 100],
+    ];
+    sync.sync([
+      mkLayer({
+        id: "floor-z",
+        type: "geojson",
+        geojson: {
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              properties: { level: 2, top: 10 },
+              geometry: { type: "Polygon", coordinates: [zRing] },
+            },
+          ],
+        },
+        style: {
+          extrusionEnabled: true,
+          extrusionHeightProperty: "top",
+          extrusionBaseProperty: "level",
+          extrusionBaseScale: 3,
+        },
+      }),
+    ]);
+    await f.flush();
+    const ds = f.calls.dataSourcesAdded[0] as {
+      entities: {
+        values: Array<{
+          polygon?: {
+            hierarchy?: { value: { positions: Array<{ z: number }> } };
+            extrudedHeight?: { value: number };
+          };
+        }>;
+      };
+    };
+    const polygon = ds.entities.values.find((e) => e.polygon)?.polygon;
+    assert.ok(polygon);
+    // The floor moves from the vertices' 100 m up by the 6 m base, as the 2D
+    // map starts the floor at its base; the roof stays at ring top + 10 m.
+    assert.deepEqual(
+      polygon.hierarchy?.value.positions.map((p) => p.z),
+      [106, 106, 106],
+    );
+    assert.equal(polygon.extrudedHeight?.value, 110);
+  });
+
+  it("re-offsets a Z polygon from its loaded vertices when a zoom base changes (#3346)", async () => {
+    const cesium = f.Cesium as unknown as Record<string, unknown>;
+    cesium.Cartographic = {
+      fromCartesian: (p: { x: number; y: number; z: number }) => ({
+        longitude: p.x,
+        latitude: p.y,
+        height: p.z,
+      }),
+    };
+    cesium.PolygonHierarchy = class {
+      constructor(
+        public positions: unknown[],
+        public holes: unknown[] = [],
+      ) {}
+    };
+    const load = f.Cesium.GeoJsonDataSource.load;
+    f.Cesium.GeoJsonDataSource.load = async (data, options) => {
+      const ds = await load(data, options);
+      for (const entity of ds.entities.values as Array<{ polygon?: Record<string, unknown> }>) {
+        if (entity.polygon?.perPositionHeight) {
+          entity.polygon.hierarchy = {
+            getValue: () => ({
+              positions: [
+                { x: 0, y: 0, z: 100 },
+                { x: 1, y: 0, z: 100 },
+              ],
+              holes: [{ positions: [{ x: 0.5, y: 0.2, z: 100 }], holes: [] }],
+            }),
+          };
+        }
+      }
+      return ds;
+    };
+    let zoom = 16;
+    const sync = newSync(f, () => zoom);
+    sync.sync([
+      mkLayer({
+        id: "zoom-base-z",
+        type: "geojson",
+        geojson: {
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              properties: { top: 10 },
+              geometry: {
+                type: "Polygon",
+                coordinates: [
+                  [
+                    [0, 0, 100],
+                    [1, 0, 100],
+                    [1, 1, 100],
+                    [0, 0, 100],
+                  ],
+                ],
+              },
+            },
+          ],
+        },
+        style: {
+          extrusionEnabled: true,
+          extrusionHeightProperty: "top",
+          extrusionAdvancedStyleEnabled: true,
+          extrusionBaseExpression: '["step", ["zoom"], 0, 15, 5, 17, 8]',
+        },
+      }),
+    ]);
+    await f.flush();
+    type Hier = { positions: Array<{ z: number }>; holes: Hier[] };
+    const ds = f.calls.dataSourcesAdded[0] as {
+      entities: { values: Array<{ polygon?: { hierarchy?: { value?: Hier } } }> };
+    };
+    const heights = () => {
+      const h = ds.entities.values.find((e) => e.polygon)?.polygon?.hierarchy;
+      const value = (
+        h && "value" in h ? h.value : (h as { getValue: () => Hier }).getValue()
+      ) as Hier;
+      return [...value.positions.map((p) => p.z), ...value.holes[0].positions.map((p) => p.z)];
+    };
+    // Base 5 at zoom 16, holes included.
+    assert.deepEqual(heights(), [105, 105, 105]);
+    // Base 8 at zoom 17.5: offset from the loaded 100 m, not stacked on 105.
+    zoom = 17.5;
+    for (const listener of [...f.calls.moveEndListeners]) listener();
+    assert.deepEqual(heights(), [108, 108, 108]);
+    // Base back to 0: the loaded vertices are restored.
+    zoom = 14;
+    for (const listener of [...f.calls.moveEndListeners]) listener();
+    assert.deepEqual(heights(), [100, 100, 100]);
+  });
+
+  it("evaluates zoom-dependent extrusion heights at the fractional camera zoom (#3346)", async () => {
+    let zoom = 5.25;
+    const sync = newSync(f, () => zoom);
+    const ramp = '["interpolate", ["linear"], ["zoom"], 0, 10, 10, 30]';
+    sync.sync([
+      mkLayer({
+        id: "ramp",
+        type: "geojson",
+        geojson: {
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              properties: {},
+              geometry: {
+                type: "Polygon",
+                coordinates: [
+                  [
+                    [0, 0],
+                    [1, 0],
+                    [1, 1],
+                    [0, 0],
+                  ],
+                ],
+              },
+            },
+          ],
+        },
+        style: {
+          extrusionEnabled: true,
+          extrusionAdvancedStyleEnabled: true,
+          extrusionHeightExpression: ramp,
+        },
+      }),
+    ]);
+    await f.flush();
+    const ds = f.calls.dataSourcesAdded[0] as {
+      entities: {
+        values: Array<{ polygon?: { extrudedHeight?: { value: number } } }>;
+      };
+    };
+    const polygon = () => ds.entities.values.find((e) => e.polygon)?.polygon;
+    // Not floored to zoom 5 (20 m), nor evaluated at zoom 0 (10 m).
+    assert.equal(polygon()?.extrudedHeight?.value, 20.5);
+
+    // Mid-flight `changed` events leave the extrusion alone: each changed
+    // height rebuilds the polygon, so it waits for the camera to settle.
+    zoom = 5.75;
+    const written = polygon()?.extrudedHeight;
+    for (const listener of [...f.calls.changedListeners]) listener();
+    assert.equal(polygon()?.extrudedHeight, written);
+
+    // The camera settles at the new zoom: the moveEnd listener re-runs it.
+    for (const listener of [...f.calls.moveEndListeners]) listener();
+    assert.equal(polygon()?.extrudedHeight?.value, 21.5);
+    assert.notEqual(polygon()?.extrudedHeight, written);
+
+    // Settling again at the same zoom writes nothing.
+    const settled = polygon()?.extrudedHeight;
+    for (const listener of [...f.calls.moveEndListeners]) listener();
+    assert.equal(polygon()?.extrudedHeight, settled);
+  });
+
+  it("keeps a selected polygon's highlight through a zoom extrusion pass (#3346)", async () => {
+    let zoom = 14.2;
+    const sync = newSync(f, () => zoom);
+    sync.sync([
+      mkLayer({
+        id: "sel",
+        type: "geojson",
+        geojson: {
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              id: "b1",
+              properties: {},
+              geometry: {
+                type: "Polygon",
+                coordinates: [
+                  [
+                    [0, 0],
+                    [1, 0],
+                    [1, 1],
+                    [0, 0],
+                  ],
+                ],
+              },
+            },
+          ],
+        },
+        style: {
+          extrusionEnabled: true,
+          extrusionAdvancedStyleEnabled: true,
+          extrusionHeightExpression: '["step", ["zoom"], 0, 15, 40]',
+          extrusionColorExpression: '["step", ["zoom"], "#ff0000", 15, "#00ff00"]',
+        },
+      }),
+    ]);
+    await f.flush();
+    type Poly = {
+      extrudedHeight?: { value: number };
+      material?: { color?: { css?: string } };
+    };
+    const ds = f.calls.dataSourcesAdded[0] as { entities: { values: Array<{ polygon?: Poly }> } };
+    const polygon = () => ds.entities.values.find((e) => e.polygon)?.polygon;
+
+    // Give the fake graphics the clone() the selection highlight uses.
+    const withClone = (g: Record<string, unknown>): Record<string, unknown> =>
+      Object.assign(g, { clone: () => withClone({ ...g }) });
+    for (const entity of ds.entities.values as Array<Record<string, unknown>>) {
+      for (const key of ["polygon", "polyline", "billboard", "point"]) {
+        const graphics = entity[key] as Record<string, unknown> | undefined;
+        if (graphics) withClone(graphics);
+      }
+    }
+
+    sync.highlight("sel", ["b1"]);
+    assert.equal(polygon()?.material?.color?.css, "#facc15");
+
+    // Crossing the stop while selected: the new height shows, and the
+    // highlight stays on instead of being replaced by the expression colour.
+    zoom = 15.5;
+    for (const listener of [...f.calls.moveEndListeners]) listener();
+    assert.equal(polygon()?.extrudedHeight?.value, 40);
+    assert.equal(polygon()?.material?.color?.css, "#facc15");
+
+    // Deselecting restores the polygon the pass wrote, not the pre-zoom one.
+    sync.highlight(undefined, []);
+    assert.equal(polygon()?.extrudedHeight?.value, 40);
+    assert.equal(polygon()?.material?.color?.css, "rgba(0,255,0,1)");
+  });
+
+  describe("zoom extrusion pass after a partial failure (#3346)", () => {
+    const square = (k: number) => ({
+      type: "Feature" as const,
+      properties: { k },
+      geometry: {
+        type: "Polygon" as const,
+        coordinates: [
+          [
+            [0, 0],
+            [1, 0],
+            [1, 1],
+            [0, 0],
+          ],
+        ],
+      },
+    });
+    type Poly = { extrudedHeight?: { value: number } };
+    const heights = (ds: unknown) =>
+      (ds as { entities: { values: Array<{ polygon?: Poly }> } }).entities.values
+        .filter((e) => e.polygon)
+        .map((e) => e.polygon?.extrudedHeight?.value);
+    /** Make `new ConstantProperty(value)` throw for values `failOn` accepts. */
+    const failConstantProperty = (failOn: (value: unknown) => boolean) => {
+      f.Cesium.ConstantProperty = class {
+        constructor(public value: unknown) {
+          if (failOn(value)) throw new Error("write failed");
+        }
+      };
+    };
+    const quietly = (run: () => void) => {
+      const warn = console.warn;
+      console.warn = () => {};
+      try {
+        run();
+      } finally {
+        console.warn = warn;
+      }
+    };
+    const settle = () => {
+      for (const listener of [...f.calls.moveEndListeners]) listener();
+    };
+
+    it("reconciles an entity that updated before a later one threw", async () => {
+      let zoom = 14;
+      const sync = newSync(f, () => zoom);
+      sync.sync([
+        mkLayer({
+          id: "partial-layer",
+          type: "geojson",
+          geojson: { type: "FeatureCollection", features: [square(1), square(2)] },
+          style: {
+            extrusionEnabled: true,
+            extrusionAdvancedStyleEnabled: true,
+            extrusionHeightExpression: '["*", ["get", "k"], ["zoom"]]',
+          },
+        }),
+      ]);
+      await f.flush();
+      const ds = f.calls.dataSourcesAdded[0];
+      assert.deepEqual(heights(ds), [14, 28]);
+
+      // At zoom 15 the first polygon takes 15 m, then the second's write throws.
+      failConstantProperty((value) => value === 30);
+      zoom = 15;
+      quietly(settle);
+      assert.deepEqual(heights(ds), [15, 28]);
+
+      // Back at zoom 14 the layer is not skipped as already done at 14.
+      failConstantProperty(() => false);
+      zoom = 14;
+      settle();
+      assert.deepEqual(heights(ds), [14, 28]);
+    });
+
+    it("rewrites an entity whose write threw after its roof was set", async () => {
+      let zoom = 14;
+      const sync = newSync(f, () => zoom);
+      sync.sync([
+        mkLayer({
+          id: "partial-entity",
+          type: "geojson",
+          geojson: { type: "FeatureCollection", features: [square(1)] },
+          style: {
+            extrusionEnabled: true,
+            extrusionAdvancedStyleEnabled: true,
+            extrusionHeightExpression: '["zoom"]',
+            extrusionBaseExpression: '["step", ["zoom"], 0, 15, 2]',
+          },
+        }),
+      ]);
+      await f.flush();
+      const ds = f.calls.dataSourcesAdded[0];
+      assert.deepEqual(heights(ds), [14]);
+
+      // At zoom 15 the roof (15 m) is written, then the base (2 m) write throws.
+      failConstantProperty((value) => value === 2);
+      zoom = 15;
+      quietly(settle);
+      assert.deepEqual(heights(ds), [15]);
+
+      // Back at zoom 14 its old record no longer matches, so the roof returns to 14 m.
+      failConstantProperty(() => false);
+      zoom = 14;
+      settle();
+      assert.deepEqual(heights(ds), [14]);
+    });
+  });
+
+  it("does not rebuild a step-zoom extrusion until the zoom crosses a stop (#3346)", async () => {
+    let zoom = 14.2;
+    const sync = newSync(f, () => zoom);
+    sync.sync([
+      mkLayer({
+        id: "step",
+        type: "geojson",
+        geojson: {
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              properties: {},
+              geometry: {
+                type: "Polygon",
+                coordinates: [
+                  [
+                    [0, 0],
+                    [1, 0],
+                    [1, 1],
+                    [0, 0],
+                  ],
+                ],
+              },
+            },
+          ],
+        },
+        style: {
+          extrusionEnabled: true,
+          extrusionAdvancedStyleEnabled: true,
+          extrusionHeightExpression: '["step", ["zoom"], 0, 15, 40]',
+        },
+      }),
+    ]);
+    await f.flush();
+    const ds = f.calls.dataSourcesAdded[0] as {
+      entities: {
+        values: Array<{ polygon?: { extrudedHeight?: { value: number } } }>;
+      };
+    };
+    const polygon = () => ds.entities.values.find((e) => e.polygon)?.polygon;
+    assert.equal(polygon()?.extrudedHeight?.value, 0);
+    const first = polygon()?.extrudedHeight;
+    zoom = 14.8;
+    for (const listener of [...f.calls.moveEndListeners]) listener();
+    assert.equal(polygon()?.extrudedHeight, first);
+    zoom = 15.1;
+    for (const listener of [...f.calls.moveEndListeners]) listener();
+    assert.equal(polygon()?.extrudedHeight?.value, 40);
   });
 
   it("re-alphas an expression-coloured extrusion through the material's colour Property", async () => {

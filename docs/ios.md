@@ -15,21 +15,23 @@ iPad. The Store build is signed and updates automatically:
 
 GeoLibre does not publish a sideloadable `.ipa` for end users; the App Store
 listing, and TestFlight for beta builds, are how it is distributed. Each release
-*does* carry a `GeoLibre_<version>_ios_app-store.ipa` asset, but unlike the
+_does_ carry a `GeoLibre_<version>_ios_app-store.ipa` asset, but unlike the
 Android APKs that is the App Store **submission** package — archived next to the
 tag so a submission stays reproducible — and it cannot be installed on a device.
 The rest of this page is for developers building the app themselves, which has to
 happen on a Mac (iOS cannot be cross-compiled from Linux).
 
 The signing and archiving pipeline behind that listing runs two ways, and either
-produces a submittable `.ipa` — bundle id `org.geolibre.app`, signed by *Apple
-Distribution*, `get-task-allow=false`, an embedded App Store provisioning
+produces a submittable `.ipa` — bundle id `org.geolibre.app`, signed by _Apple
+Distribution_, `get-task-allow=false`, an embedded App Store provisioning
 profile, the merged location usage string, and the web assets embedded in the
 binary:
 
-- **Locally** on a Mac (Xcode 26.6 / iOS SDK 26.5): `tauri ios init` → unsigned
-  archive → `xcodebuild -exportArchive`.
-- **In CI**, on a `macos-15` runner (Xcode 26.3): it imports the certificate and
+- **Locally** on a Mac with Xcode 27+ (iOS 27 SDK) and rustup's `llvm-tools`
+  component: `tauri ios init` → unsigned archive → `xcodebuild -exportArchive`.
+  From April 2027 App Store Connect rejects uploads built with an older Xcode,
+  so an Xcode 26 archive will not meet that future SDK requirement.
+- **In CI**, on the `xcode-27` runner (Xcode 27): it imports the certificate and
   profile from the `APPLE_IOS_*` secrets, archives, exports under manual
   signing, verifies the signature, and publishes the `geolibre-ios-ipa`
   artifact.
@@ -45,21 +47,46 @@ Tools that depend on a **local desktop process** are hidden on mobile because
 iOS has no Python sidecar or local helper binaries and its sandbox forbids
 spawning subprocesses:
 
-- Processing → GeoLibre Toolbox → **Raster**, **Conversion**, **AI Segmentation**
-  (all need the Python sidecar). The Whitebox geoprocessing toolbox runs in
-  WebAssembly, needs no sidecar, and stays available.
-- Add Data → **PostgreSQL** (served by the local Martin tile server)
+- Processing → GeoLibre Toolbox → **Conversion**, **AI Segmentation**, and the
+  sidecar-backed **Raster** tools (all need the Python sidecar; the Raster
+  submenu keeps only the client-side **Download Global DEM** tool). The Whitebox
+  geoprocessing toolbox runs in WebAssembly, needs no sidecar, and stays
+  available.
+- Add Data → **SQL Server**
 
 These are gated by a user-agent `isMobile()` check (which already matches
-iPhone/iPad), so the Add Data menu and the Layer panel's add-data group never
-offer them. Everything else runs client-side.
+iPhone/iPad), so the Processing menu, the Add Data menu, and the Layer panel's
+add-data group never offer them. Everything else runs client-side.
 
-PostgreSQL has one entry point that check does not cover: the Browser panel
-keeps its **Databases** section on every platform for discovery, so its ＋ still
-opens the PostgreSQL dialog. The dialog gates on `isDesktopRuntime()`
-(`isTauri() && !isMobile()`) rather than on `isTauri()` alone, so on iOS it
-shows the "requires GeoLibre Desktop" notice and disables Connect instead of
-calling a sidecar that cannot exist (GeoLibre#2091).
+Add Data → **PostgreSQL** works differently on mobile. The app cannot launch
+the Martin tile server, so the database renders the vector tiles itself
+(`ST_AsMVT`, PostGIS 3.0 or later) and the app fetches them over a direct
+PostgreSQL connection. The database server must therefore be reachable from
+the device's network. Mobile layers are read-only: the editable mode needs the
+desktop app's Python sidecar.
+
+TLS follows libpq's `sslmode`. `prefer` (the default) tries TLS first but
+falls back to a plaintext connection when the server does not offer it; to
+make encryption mandatory, use `require`, `verify-ca` or `verify-full`.
+`require` encrypts without checking the server certificate, `verify-ca`
+checks the chain and `verify-full` also the host name, against the bundled
+public roots or the PEM file named by `sslrootcert`. Connections through PgBouncer and hosted poolers
+work: the 30-second query timeout is set after connecting, not as a startup
+parameter.
+
+The database sources have one entry point that check does not cover: the Browser
+panel keeps its **Databases** section on every platform for discovery, so its ＋
+still opens the connection dialog. The SQL Server dialog gates on
+`isDesktopRuntime()` (`isTauri() && !isMobile()`) rather than on `isTauri()`
+alone, so on iOS it shows the "requires GeoLibre Desktop" notice and disables
+Connect instead of calling a helper that cannot exist (GeoLibre#2091). The
+PostgreSQL dialog opens its mobile form instead. Expanding a saved PostgreSQL
+connection in the Browser panel to list its tables still needs the desktop app.
+
+Unlike Android, the App Store build also hides **Earth Engine**: signing in from
+the packaged app needs a loopback OAuth listener, which the Apple App Store
+builds compile out (`src-tauri/src/lib.rs`) so the app binds no listening
+socket.
 
 ## Location permission (required)
 
@@ -80,7 +107,7 @@ this file is the durable home for the string — the same reason Android's manif
 permissions come from the plugin rather than a hand-edited, regenerated manifest.
 It covers all three location consumers: Field Collection, GPS Tracking, and the
 Controls → GeoLocate map control. After a build, confirm the key survived the
-merge (see *Build* below).
+merge (see _Build_ below).
 
 ## Minimum iOS version
 
@@ -102,7 +129,7 @@ That is below Apple's floor: starting Spring 2027, App Store Connect refuses any
 upload with a `MinimumOSVersion` under 15.0. Until then it accepts the build and
 sends a warning email afterward (`ITMS-90068`), which is how version 2.5.0
 build 7 was found to have shipped at 14.0. That build is the one that was
-approved, so the live App Store listing still reads *iOS 14.0 or later*; the
+approved, so the live App Store listing still reads _iOS 14.0 or later_; the
 listing picks up 15.0 with the next release.
 
 Because `gen/apple` is generated, a change here only takes effect once the
@@ -127,7 +154,7 @@ npx tauri ios build --no-sign
   src-tauri/gen/apple/build/geolibre-desktop_iOS.xcarchive/Products/Applications/GeoLibre.app/Info.plist
 ```
 
-The CI job asserts this in two places (see *Continuous integration*): the
+The CI job asserts this in two places (see _Continuous integration_): the
 configured value against Apple's floor and against the generated `project.yml`
 right after `ios init`, and then the exported `.ipa`'s `MinimumOSVersion`, which
 is the copy App Store Connect actually reads.
@@ -165,7 +192,7 @@ npx tauri ios build --no-sign          # unsigned .ipa + .xcarchive (no Apple ac
 
 > **`npx tauri ios build --export-method app-store-connect` does not work as-is.**
 > The project `tauri ios init` generates bakes `CODE_SIGN_IDENTITY = "iPhone
-> Developer"` into *both* the debug and release configurations, so Xcode resolves
+> Developer"` into _both_ the debug and release configurations, so Xcode resolves
 > **development** signing even when the export method is App Store. Automatic
 > development signing then demands a registered device and fails with:
 >
@@ -176,8 +203,8 @@ npx tauri ios build --no-sign          # unsigned .ipa + .xcarchive (no Apple ac
 > ```
 >
 > Overriding `CODE_SIGN_IDENTITY="Apple Distribution"` does not help either —
-> Xcode rejects it as *"automatically signed for development, but a conflicting
-> code signing identity … has been manually specified."*
+> Xcode rejects it as _"automatically signed for development, but a conflicting
+> code signing identity … has been manually specified."_
 >
 > Split the archive from the export instead. Archive **unsigned**, then let the
 > export step do the distribution signing — this needs no registered device, and
@@ -208,11 +235,11 @@ npx tauri ios build --no-sign          # unsigned .ipa + .xcarchive (no Apple ac
 >
 > This produces a genuinely submittable `build/appstore/GeoLibre.ipa`: signed by
 > `Apple Distribution`, `get-task-allow=false`, entitlement
-> `<TEAM>.org.geolibre.app`, and an embedded *iOS Team Store Provisioning
-> Profile*. Verify with `codesign -dvvv` before uploading.
+> `<TEAM>.org.geolibre.app`, and an embedded _iOS Team Store Provisioning
+> Profile_. Verify with `codesign -dvvv` before uploading.
 >
 > Note the certificate Xcode creates this way is **Cloud Managed**, so it does
-> *not* appear in `security find-identity -v -p codesigning`. An empty identity
+> _not_ appear in `security find-identity -v -p codesigning`. An empty identity
 > list is not evidence the signing failed — check the `.ipa` itself.
 
 - `gen/apple` is generated (git-ignored) and regenerated on demand. `init`
@@ -260,8 +287,8 @@ identity is imported from secrets (below).
 > an Xcode-managed profile. Neither can be fed to CI: a cloud-managed identity
 > has no exportable private key, so there is no `.p12` to base64, and CI's
 > manual-signing export rejects an Xcode-managed profile outright
-> (*"is Xcode managed, but signing settings require a manually managed
-> profile"*). For CI you must create a **separate, manually managed** pair in the
+> (_"is Xcode managed, but signing settings require a manually managed
+> profile"_). For CI you must create a **separate, manually managed** pair in the
 > Developer portal — an Apple Distribution certificate from a CSR you generate in
 > Keychain Access (so you hold the private key and can export the `.p12`), plus
 > an App Store provisioning profile for `org.geolibre.app` bound to it. Holding
@@ -270,7 +297,7 @@ identity is imported from secrets (below).
 
 ## Continuous integration
 
-`.github/workflows/ios.yml` runs on `macos-15` on each published GitHub release
+`.github/workflows/ios.yml` runs on `xcode-27` on each published GitHub release
 (and on demand via "Run workflow"). Because iOS can't be cross-compiled from
 Linux, this is the only mobile workflow that needs a macOS runner. The image is
 not free to choose — see the Xcode floor below.
@@ -282,12 +309,12 @@ not free to choose — see the Xcode floor below.
   on a published release, as the `GeoLibre_<version>_ios_app-store.ipa` release
   asset, which outlives the artifact's 14-day retention:
   - `APPLE_IOS_CERTIFICATE_BASE64` — `base64 -i dist.p12`
-  - `APPLE_IOS_CERTIFICATE_PASSWORD`
+  - `APPLE_IOS_CERTIFICATE_PASSWORD` — only if the `.p12` is password-protected
   - `APPLE_IOS_PROVISIONING_PROFILE_BASE64` — `base64 -i profile.mobileprovision`
   - `APPLE_TEAM_ID` — **reused** from the existing macOS/Homebrew signing
     secrets; the Team ID is account-wide.
 - **Without them**, it falls back to a no-signing **compile check**
-  (`cargo build --lib --target aarch64-apple-ios`) so CI still catches iOS build
+  (`cargo build --lib --release --target aarch64-apple-ios`) so CI still catches iOS build
   breakage; it just can't produce an installable `.ipa`. A release run in that
   state attaches nothing and logs a warning saying which secrets were missing,
   rather than failing the release.
@@ -296,7 +323,7 @@ not free to choose — see the Xcode floor below.
 
 Only the **Team ID**. The repo's release workflow already signs and notarizes the
 macOS build for the Homebrew cask, but its `APPLE_CERTIFICATE` is a **Developer ID
-Application** certificate — that type signs macOS apps distributed *outside* the
+Application** certificate — that type signs macOS apps distributed _outside_ the
 App Store and **cannot sign an iOS app**. iOS needs its own **Apple Distribution**
 certificate and a **provisioning profile** (Developer ID distribution has
 neither), so those are the `APPLE_IOS_*` secrets above, deliberately named apart
@@ -308,7 +335,7 @@ add an Apple Distribution certificate and an App Store provisioning profile for
 > **Why the job archives and exports as two steps.** It archives with
 > `npx tauri ios build --no-sign` and then signs in a separate
 > `xcodebuild -exportArchive` step using **manual** signing, for the reason given
-> under *Build*: `tauri ios build --export-method` cannot sign this project,
+> under _Build_: `tauri ios build --export-method` cannot sign this project,
 > because the generated project bakes in `CODE_SIGN_IDENTITY = "iPhone
 > Developer"` and automatic signing therefore hunts for a development profile no
 > matter what the export method says.
@@ -331,17 +358,39 @@ add an Apple Distribution certificate and an App Store provisioning profile for
 >   future Xcode project file format (77).
 > ```
 >
-> The job therefore runs on `macos-15` and explicitly selects the newest Xcode on
-> the image rather than trusting its default, failing early with a clear message
-> if that is older than 16. Note this floor comes from the **Tauri CLI's**
+> The job therefore runs on the `xcode-27` image and explicitly selects the newest
+> Xcode on it rather than trusting its default, failing early with a clear message
+> if that is older than 16 (project format) or 27 (App Store SDK floor, below).
+> Note the Xcode 16 floor comes from the **Tauri CLI's**
 > generated project, not from anything in this repo — re-check it whenever the
 > Tauri CLI is bumped.
 >
 > Separately, App Store Connect rejects uploads built against an SDK below its
-> current floor. That failure is *silent* at build time — an older-but-openable
+> current floor. That failure is _silent_ at build time — an older-but-openable
 > Xcode still produces an `.ipa` and only fails at upload. The Xcode version and
 > iOS SDK list are printed into the run log so a rejected upload can be diagnosed
 > from the run instead of guessed at.
+>
+> That floor is now **Xcode 27 / the iOS 27 SDK**: from April 2027 App Store
+> Connect refuses iOS uploads built with anything older. The v3.10.0 build
+> (`macos-15`, Xcode 26.3, iOS 26.2 SDK) was accepted with an ITMS-90725
+> warning. No `macos-*` image ships Xcode 27 yet, so the job runs on GitHub's
+> `xcode-27` image, and the Xcode step fails before archiving if the selected
+> Xcode is older than 27. Raise that check and the runner label when Apple
+> announces the next floor.
+>
+> Xcode 27 also needs rustup's **`llvm-tools`** component (`rustup component add
+> llvm-tools`, locally too). Its SwiftPM hides the `@_cdecl` exports of the Swift
+> plugin packages, and swift-rs uses rustup's `llvm-objcopy` to make them global
+> again. Without it the build only prints a cargo warning (`swift-rs:
+> llvm-objcopy not found`) and then fails to link with `Undefined symbols:
+> _init_plugin_geolocation`. The logic is `globalize_cdecl_symbols` in swift-rs's
+> `src-rs/build.rs` (1.0.8+). If a build already failed this way, run
+> `cargo clean --manifest-path apps/geolibre-desktop/src-tauri/Cargo.toml` from
+> the repository root after installing the component. To clean only the failing
+> plugin crate, add `-p <crate>` to that command.
+> Without that clean, Cargo can reuse the cached build-script output, skip the
+> globalization step, and fail the link again.
 
 The `workflow_dispatch` `export_method` input picks the export path
 (`app-store-connect` for TestFlight/App Store, `release-testing` for ad-hoc
@@ -360,13 +409,13 @@ registered devices, `debugging` for development).
 
 GeoLibre is **live on the
 [App Store](https://apps.apple.com/app/geolibre/id6796039674)**, so the one-time
-onboarding below is finished; each step it covers is marked *(Done.)* and only
+onboarding below is finished; each step it covers is marked _(Done.)_ and only
 needs revisiting when something it declares changes. Every subsequent release
 repeats step 3, upload a build and submit it for review, under the standing
 constraint in step 2. The build side is covered by the CI workflow; the rest is
 App Store Connect.
 
-1. **App record.** *(Done.)* In App Store Connect, create a new app with the
+1. **App record.** _(Done.)_ In App Store Connect, create a new app with the
    bundle id `org.geolibre.app` (register the app id in the Developer portal
    first). GeoLibre's record is Apple ID `6796039674`, listed under Productivity.
 2. **Minimum Functionality (Guideline 4.2).** Apple rejects apps that are "a
@@ -395,7 +444,7 @@ App Store Connect.
    comparison.
 
    This is deliberately **not** done with `tauri ios build --build-number`:
-   that flag *appends* to the version, producing e.g. `2.4.0.42`. A
+   that flag _appends_ to the version, producing e.g. `2.4.0.42`. A
    `CFBundleVersion` may hold at most **three** period-separated integers, so
    App Store Connect rejects a four-component value at upload
    (`ITMS-90060`) — after the whole build has run. The verify step asserts the
@@ -403,18 +452,19 @@ App Store Connect.
 
    Uploading by hand (no CI) means setting the build number yourself if the
    marketing version has been uploaded before.
-4. **Store listing.** *(Done.)* Icon (already generated under
+
+4. **Store listing.** _(Done.)_ Icon (already generated under
    `src-tauri/icons/ios`), screenshots for the required device sizes (6.7" and
    6.5" iPhone, plus 12.9" iPad — a GIS workspace is genuinely
    iPad-appropriate), description, keywords.
-5. **Privacy.** *(Done.)* Fill the **App Privacy** questionnaire honestly —
+5. **Privacy.** _(Done.)_ Fill the **App Privacy** questionnaire honestly —
    declare each network destination (geocoding, the AI assistant, basemap/tile
-   fetches, Google OAuth for Earth Engine) and that location is used *when in
-   use* and not collected by a backend. Point the privacy policy URL at the
+   fetches, Google OAuth for Earth Engine) and that location is used _when in
+   use_ and not collected by a backend. Point the privacy policy URL at the
    published [privacy policy](privacy.md).
-6. **Age rating and category.** *(Done.)* GeoLibre is listed under
+6. **Age rating and category.** _(Done.)_ GeoLibre is listed under
    **Productivity**.
-7. **Export compliance.** *(Done.)* Already declared in
+7. **Export compliance.** _(Done.)_ Already declared in
    `src-tauri/Info.ios.plist`:
 
    ```xml
@@ -422,7 +472,7 @@ App Store Connect.
    <false/>
    ```
 
-   App Store Connect asks about encryption on *every* upload, and a build with
+   App Store Connect asks about encryption on _every_ upload, and a build with
    the question unanswered cannot be submitted or sent to testers ("Missing
    Compliance"). Declaring it in the plist answers it once, at build time.
 
@@ -435,17 +485,78 @@ App Store Connect.
    Builds uploaded before this key was added (the first 2.4.0 upload) still
    need the question answered by hand in App Store Connect.
 
+## Local data imports
+
+Data-file imports use the Files document picker, including GeoTIFFs with image
+MIME types. GeoLibre streams each explicit import selection into
+`Library/Application Support/org.geolibre.app/picked-documents/<selection>/data/`
+inside its sandbox before returning decoded filesystem paths to data readers.
+Companion files selected together share a folder. A sibling manifest records
+import paths, byte counts, and SHA-256 fingerprints. Files and directory entries
+are synchronized, then the complete selection is published by an atomic rename.
+Failed selections are removed; the next import recovers abandoned private stages.
+An abandoned stage that cannot be deleted produces a native diagnostic warning
+while new imports continue in separate folders.
+
+These copies are local to this app installation. Collaboration can embed vector
+features, but file-backed layers whose data is not embedded, such as local
+rasters and tile archives, still require an accessible data source on each
+device. Container rebasing restores references within the same installation
+and does not synchronize files between devices.
+
+These are independent copies. The provider document stays unchanged, and saving
+GeoJSON edits writes to the imported copy. Other mobile formats still require
+exporting edited data rather than a desktop sidecar writer. Each new selection
+gets a separate folder because temporary import URLs do not reliably identify
+the original provider document. Published copies remain until the app's stored
+data is removed; closing a project or removing a layer does not delete them.
+Project exports do not bundle these local files.
+
+At startup, GeoLibre resolves the current sandbox location and restores file
+access only for regular files in published import folders. Saved project and
+library references retain their selection identity and filename but are rebased
+to that current location before readers see them, since iOS can change the
+container prefix during an app update. Local edits remain readable; the original
+import fingerprint is a provenance record rather than a read-time integrity gate.
+If startup cannot initialize imported-file access, the workspace still opens,
+but projects and library entries that need retained copies stay unloaded until
+initialization succeeds. This preserves their references instead of treating
+old container paths as missing files and removing their layers.
+Configured startup layers and inline project links are preserved for retry,
+and creating a blank workspace remains available during the outage.
+Restart GeoLibre to retry initialization. Until it succeeds, both existing
+retained imports and newly picked data files are held before layer publication.
+A new pick can still create its managed copy, but it cannot open in the workspace
+until access initialization succeeds. Those copies remain available for a later
+successful launch.
+Failure to prepare or read the import root activates this hold; problems with
+individual import folders are reported while healthy files remain authorized.
+An individual file disappearing during the scan does not hide the later healthy
+files in that same selection.
+Inventory directory synchronization warnings are written to native diagnostics;
+they do not report readable files as unavailable. Import inspection or access
+grant failures still produce the restoration warning.
+Copy publication synchronizes all storage ancestors through the existing app
+Library directory, including directories created by an earlier failed attempt.
+Synchronization stays inside the app sandbox.
+
+The copy store and path handling have automated tests. Real iOS device checks
+for picking, rendering, offline restart, and provider cancellation remain
+outstanding. Open-in-place project URLs use their separate scoped access flow.
+
 ## Known limitations / follow-ups
 
 Most mirror Android:
 
-- Local-file sources (MBTiles, local rasters, project files) assume real
-  filesystem paths; iOS hands apps sandboxed URLs via the document picker, so
-  those flows need adapting before they work natively.
-- The **Download Offline Area** tool relies on a service worker, which the Tauri
-  builds don't use — it's a PWA feature. Native offline basemap caching is future
+- Local GeoPackage, MBTiles, and raster imports have a managed-copy adapter.
+  Real-device verification remains outstanding, including scoped project-file
+  access and provider-specific behavior.
+- **Offline basemap** includes shared native PMTiles and MBTiles extraction and package storage rather than
+  the PWA's service-worker cache. See [Native offline basemap packages](native-offline-packages.md).
+  Real iOS device verification and conflict-aware sync remain future
   work.
-- Earth Engine OAuth uses a desktop loopback/multi-window flow; a mobile
-  deep-link redirect (an iOS URL scheme / universal link) is future work.
+- Earth Engine is hidden in the App Store build because its OAuth uses a
+  desktop loopback flow; a mobile deep-link redirect (an iOS URL scheme /
+  universal link) is future work.
 - iPadOS multitasking (Split View / Stage Manager) hasn't been tuned; the
   responsive layout should adapt, but verify on a real iPad before release.

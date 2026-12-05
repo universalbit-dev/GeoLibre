@@ -1,16 +1,56 @@
 import { isPluginEngineSupported } from "./types";
 import {
+  createLazyPlugin,
+  PluginOperationSupersededError,
+  type LazyPluginRegistration,
+} from "./builtin-plugin-lifecycle";
+import {
   getAssistantToolOwnerScope,
   unregisterAssistantToolsByOwner,
 } from "./assistant-tool-registry";
+import { unsubscribeTimelineByOwner } from "./time-slider-state";
+import { unregisterFileHandlersByOwner } from "./file-handler-registry";
+import { releasePluginDeckLayers } from "./plugin-deck-layer-release";
+import { unregisterFloatingPanelsByOwner } from "./floating-panel-registry";
+import { unregisterMenuContributionsByOwner } from "./menu-contribution-registry";
+import { unregisterRightPanelsByOwner } from "./right-panel-registry";
+import { unregisterToolbarMenusByOwner } from "./toolbar-menu-registry";
 import type { MapRendererKind, ProjectPluginState } from "@geolibre/core";
 import type { IControl } from "maplibre-gl";
 import type {
   GeoLibreAppAPI,
+  GeoLibreCredentialLocation,
+  GeoLibreFileHandler,
+  GeoLibreFloatingPanelRegistration,
   GeoLibreMapControlPosition,
   GeoLibrePlugin,
+  GeoLibreMenuContribution,
+  GeoLibreRightPanelRegistration,
+  GeoLibreTimelineState,
   GeoLibreToolbarMenu,
 } from "./types";
+
+const ownedMapProtocols = new Map<string, Set<() => void>>();
+
+/**
+ * Drop the host-side registrations a plugin owns once it stops being active
+ * (deactivated, unregistered, or a failed activation). Host registries are
+ * keyed by owner so a plugin that forgets to dispose of them in `deactivate`
+ * cannot leave stale entries behind.
+ */
+function releaseOwnedRegistrations(id: string): void {
+  // First, before any panel `onClose` hook below can run plugin code: a
+  // protocol registered from there belongs to a newer activation.
+  for (const dispose of ownedMapProtocols.get(id) ?? []) dispose();
+  unregisterAssistantToolsByOwner(id);
+  unregisterMenuContributionsByOwner(id);
+  unregisterFileHandlersByOwner(id);
+  unregisterToolbarMenusByOwner(id);
+  unregisterRightPanelsByOwner(id);
+  unregisterFloatingPanelsByOwner(id);
+  unsubscribeTimelineByOwner(id);
+  releasePluginDeckLayers(id);
+}
 
 export class PluginManager {
   private renderer: MapRendererKind | null = null;
@@ -21,6 +61,11 @@ export class PluginManager {
 
   private supportsEngine(id: string, app: GeoLibreAppAPI): boolean {
     return isPluginEngineSupported(this.plugins.get(id), app.getMapRenderer?.() ?? "maplibre");
+  }
+
+  /** Whether a session-scoped plugin stays active through a restore on this renderer. */
+  private keepsSessionActivation(id: string, app: GeoLibreAppAPI): boolean {
+    return Boolean(this.plugins.get(id)?.sessionScoped) && this.supportsEngine(id, app);
   }
 
   private scopeAppToPlugin(
@@ -44,18 +89,69 @@ export class PluginManager {
     queueMicrotask(() => {
       synchronous = false;
     });
-    return scopeAppToPlugin(app, id, {
+    const scoped = scopeAppToPlugin(app, id, {
       ...options,
+      pluginName: plugin?.name,
+      isLive: () => this.activating.has(id) || this.active.has(id),
       canAddControl: () =>
         this.plugins.get(id) === plugin &&
         (app.getMapRenderer?.() ?? "maplibre") === renderer &&
-        this.supportsEngine(id, app) &&
+        (options.hostHelper || this.supportsEngine(id, app)) &&
         this.activationGenerations.get(id) === generation &&
         (this.activating.has(id) ||
           this.active.has(id) ||
           (!options.assistantTools &&
             (synchronous || (restorePass !== undefined && restorePass === this.restorePass)))),
     });
+    if (app.setUrlParameters) {
+      scoped.setUrlParameters = (params) => {
+        if (
+          this.plugins.get(id) !== plugin ||
+          this.activationGenerations.get(id) !== generation ||
+          (!this.active.has(id) && !this.activating.has(id)) ||
+          (app.getMapRenderer?.() ?? "maplibre") !== renderer
+        )
+          return;
+        if (this.writeUrlParameters(id, app, params)) this.urlPublishingPlugins.add(id);
+      };
+    }
+    return scoped;
+  }
+
+  private writeUrlParameters(id: string, app: GeoLibreAppAPI, params: URLSearchParams): boolean {
+    // The trailing argument is host-only. Plugins only receive the scoped API.
+    const write = app.setUrlParameters as
+      | ((params: URLSearchParams, names: readonly string[]) => void)
+      | undefined;
+    if (!write) return false;
+    const ownedNames = this.writableUrlParameterNamesById.get(id) ?? [];
+    const declaredNames = new Set(this.urlParameterNamesById.get(id) ?? []);
+    const currentNames = ownedNames.filter((name) => declaredNames.has(name));
+    // Retired names remain reserved until this host-backed write clears them,
+    // but a replacement may only publish its current declarations.
+    const currentParams = new URLSearchParams();
+    for (const name of currentNames) {
+      for (const value of params.getAll(name)) currentParams.append(name, value);
+    }
+    try {
+      write(currentParams, ownedNames);
+      this.writableUrlParameterNamesById.set(id, currentNames);
+      return true;
+    } catch (error) {
+      // Address-bar updates must not interrupt plugin lifecycle cleanup. Keep
+      // retired claims until a later successful write can clear their values.
+      console.warn(`Failed to update URL parameters for plugin '${id}'.`, error);
+      return false;
+    }
+  }
+
+  private clearUrlParameters(id: string, app: GeoLibreAppAPI, publishedOnly = false): void {
+    // An activation that never published must leave its inbound link intact
+    // so a declined or failed activation can be retried with the same input.
+    if (publishedOnly && !this.urlPublishingPlugins.has(id)) return;
+    if (this.writeUrlParameters(id, app, new URLSearchParams())) {
+      this.urlPublishingPlugins.delete(id);
+    }
   }
 
   private plugins = new Map<string, GeoLibrePlugin>();
@@ -65,13 +161,71 @@ export class PluginManager {
   private handledUrlParametersByContext = new Map<string, Set<string>>();
   private inFlightUrlContexts = new Map<string, number>();
   private urlParameterNamesById = new Map<string, string[]>();
+  private writableUrlParameterNamesById = new Map<string, string[]>();
+  private urlPublishingPlugins = new Set<string>();
   private listeners = new Set<() => void>();
+  private beforeActivateListeners = new Set<(pluginId: string) => void>();
   private activationGenerations = new Map<string, number>();
   private activationResults = new Map<string, Promise<boolean>>();
   private activating = new Set<string>();
   private version = 0;
+  private lazyPlugins = new Map<string, ReturnType<typeof createLazyPlugin>>();
 
   register(plugin: GeoLibrePlugin): void {
+    this.lazyPlugins.delete(plugin.id);
+    this.registerPlugin(plugin);
+  }
+
+  /** Register metadata now and defer implementation loading until it is needed. */
+  registerLazy(registration: LazyPluginRegistration): void {
+    const id = registration.metadata.id;
+    if (this.plugins.has(id)) throw new Error(`Plugin '${id}' is already registered.`);
+    const controller: ReturnType<typeof createLazyPlugin> = createLazyPlugin(registration, {
+      restoreGeneration: () => this.restorePass,
+      isRegistered: () => this.plugins.get(id) === controller.plugin,
+      changed: () => this.notify(),
+      reportError: (error) => console.warn(`[GeoLibre] Could not restore plugin '${id}'.`, error),
+    });
+    this.lazyPlugins.set(id, controller);
+    this.registerPlugin(controller.plugin, true);
+  }
+
+  /** Prepare saved settings before a host invokes a module's data/UI helper. */
+  async preparePlugin(id: string, app: GeoLibreAppAPI): Promise<GeoLibrePlugin | undefined> {
+    const plugin = this.plugins.get(id);
+    if (!plugin) return undefined;
+    const controller = this.lazyPlugins.get(id);
+    return controller
+      ? controller.prepare(this.scopeAppToPlugin(app, id, { hostHelper: true }, this.restorePass))
+      : plugin;
+  }
+
+  /** Run a host helper against prepared state and the current project scope. */
+  async runPluginHelper<Result>(
+    id: string,
+    app: GeoLibreAppAPI,
+    action: (implementation: GeoLibrePlugin, app: GeoLibreAppAPI) => Result,
+  ): Promise<Result | undefined> {
+    const registered = this.plugins.get(id);
+    const restorePass = this.restorePass;
+    const renderer = app.getMapRenderer?.() ?? "maplibre";
+    const implementation = await this.preparePlugin(id, app);
+    if (!implementation) return;
+    if (
+      registered !== this.plugins.get(id) ||
+      restorePass !== this.restorePass ||
+      renderer !== (app.getMapRenderer?.() ?? "maplibre")
+    )
+      throw new PluginOperationSupersededError(`Plugin '${id}' helper was superseded.`);
+    const result = action(
+      implementation,
+      this.scopeAppToPlugin(app, id, { hostHelper: true }, restorePass),
+    );
+    this.notify();
+    return result;
+  }
+
+  private registerPlugin(plugin: GeoLibrePlugin, deferDefaultActivation = false): void {
     const previous = this.plugins.get(plugin.id);
     if (previous && previous !== plugin) {
       // Evict the plugin's dedup entries from every retained context so a
@@ -84,7 +238,28 @@ export class PluginManager {
       }
     }
     this.plugins.set(plugin.id, plugin);
-    this.urlParameterNamesById.set(plugin.id, normalizeUrlParameterNames(plugin.urlParameterNames));
+    // Keep the first registration's claim so another plugin cannot overwrite
+    // or clear its published state, even when that owner is inactive.
+    const claimed = new Set(
+      [...this.writableUrlParameterNamesById]
+        .filter(([id]) => id !== plugin.id)
+        .flatMap(([, names]) => names),
+    );
+    const requestedNames = normalizeUrlParameterNames(plugin.urlParameterNames);
+    // URL reads remain shareable for backwards-compatible dispatch semantics.
+    this.urlParameterNamesById.set(plugin.id, requestedNames);
+    const conflictingNames = requestedNames.filter((name) => claimed.has(name));
+    if (conflictingNames.length > 0) {
+      console.warn(
+        `Plugin '${plugin.id}' cannot own URL parameters already declared by another plugin: ${conflictingNames.join(", ")}`,
+      );
+    }
+    this.writableUrlParameterNamesById.set(plugin.id, [
+      ...new Set([
+        ...(this.writableUrlParameterNamesById.get(plugin.id) ?? []),
+        ...requestedNames.filter((name) => !claimed.has(name)),
+      ]),
+    ]);
     const defaultPosition = plugin.getMapControlPosition?.();
     if (defaultPosition) {
       this.defaultMapControlPositions.set(plugin.id, defaultPosition);
@@ -95,7 +270,7 @@ export class PluginManager {
     // layer control is added by MapController.init regardless of plugin state).
     if (plugin.activeByDefault) {
       this.defaultActive.add(plugin.id);
-      this.active.add(plugin.id);
+      if (!deferDefaultActivation) this.active.add(plugin.id);
     } else {
       this.defaultActive.delete(plugin.id);
     }
@@ -117,6 +292,18 @@ export class PluginManager {
     this.defaultActive.add(id);
   }
 
+  /** Clear a policy-applied default-active mark without undoing a plugin's own activeByDefault. */
+  unmarkDefaultActive(id: string): void {
+    const plugin = this.plugins.get(id);
+    if (plugin?.activeByDefault) return;
+    this.defaultActive.delete(id);
+  }
+
+  /** Whether a plugin is currently marked active by default for fresh projects. */
+  isDefaultActive(id: string): boolean {
+    return this.defaultActive.has(id);
+  }
+
   // Remove a plugin at runtime: deactivate it first (so an active plugin tears
   // down its map control) and drop all of its tracking state, then notify so
   // the Plugins menu updates without a reload. Used when an external plugin's
@@ -132,18 +319,22 @@ export class PluginManager {
       }
       this.active.delete(id);
     }
-    unregisterAssistantToolsByOwner(id);
+    // Invalidate any watcher or retained scoped callback before releasing owned
+    // registrations (whose `onClose` hooks run synchronously). Keep the counter
+    // monotonic so a re-registered plugin cannot reuse the same generation id.
+    this.nextActivationGeneration(id);
+    this.activationResults.delete(id);
+    this.activating.delete(id);
+    releaseOwnedRegistrations(id);
+    this.clearUrlParameters(id, app);
     this.plugins.delete(id);
+    this.lazyPlugins.delete(id);
     this.deferredActive.delete(id);
     this.defaultActive.delete(id);
     this.defaultMapControlPositions.delete(id);
     this.urlParameterNamesById.delete(id);
-    // Invalidate any watcher retained by an activation Promise from the old
-    // plugin instance. Keep the counter monotonic so a re-registered plugin
-    // cannot reuse the same generation identity.
-    this.nextActivationGeneration(id);
-    this.activationResults.delete(id);
-    this.activating.delete(id);
+    this.writableUrlParameterNamesById.delete(id);
+    this.urlPublishingPlugins.delete(id);
     for (const handled of this.handledUrlParametersByContext.values()) {
       handled.delete(id);
     }
@@ -223,8 +414,11 @@ export class PluginManager {
       // persist project state must overwrite manifestUrls with the real list
       // (see TopToolbar.handleSave and persistProjectPluginState).
       manifestUrls: [],
+      // A session-scoped plugin's activation is not part of the project.
       activePluginIds: Array.from(this.plugins.keys()).filter(
-        (id) => this.active.has(id) || this.deferredActive.has(id),
+        (id) =>
+          !this.plugins.get(id)?.sessionScoped &&
+          (this.active.has(id) || this.deferredActive.has(id)),
       ),
       mapControlPositions,
       settings,
@@ -244,12 +438,34 @@ export class PluginManager {
     return () => this.listeners.delete(listener);
   }
 
+  /**
+   * Register a synchronous hook invoked whenever a plugin is about to activate
+   * (used by the host to kick off lazy stylesheet chunks before the plugin
+   * mounts its DOM).
+   */
+  onBeforeActivate(listener: (pluginId: string) => void): () => void {
+    this.beforeActivateListeners.add(listener);
+    return () => this.beforeActivateListeners.delete(listener);
+  }
+
+  /** Run the {@link onBeforeActivate} listeners for `id`; a throwing one is logged, not fatal. */
+  private notifyBeforeActivate(id: string): void {
+    for (const listener of this.beforeActivateListeners) {
+      try {
+        listener(id);
+      } catch (error) {
+        console.warn(`[GeoLibre] onBeforeActivate listener failed for "${id}"`, error);
+      }
+    }
+  }
+
   activate(id: string, app: GeoLibreAppAPI): boolean | Promise<boolean> {
     const plugin = this.plugins.get(id);
     if (!plugin || !this.supportsEngine(id, app) || this.activating.has(id)) return false;
     const pendingResult = this.activationResults.get(id);
     if (pendingResult) return pendingResult;
     if (this.active.has(id)) return true;
+    this.notifyBeforeActivate(id);
     const displaced = this.deactivateExclusiveSiblings(id, plugin, app);
     const restoreDisplaced = () => {
       for (const displacedId of displaced) this.activate(displacedId, app);
@@ -261,26 +477,22 @@ export class PluginManager {
     try {
       activated = plugin.activate(scopedApp);
     } catch (error) {
-      unregisterAssistantToolsByOwner(id);
+      releaseOwnedRegistrations(id);
+      this.clearUrlParameters(id, app, true);
       restoreDisplaced();
       throw error;
     } finally {
       this.activating.delete(id);
     }
     if (activated === false) {
-      unregisterAssistantToolsByOwner(id);
+      releaseOwnedRegistrations(id);
+      this.clearUrlParameters(id, app, true);
       restoreDisplaced();
       return false;
     }
     this.active.add(id);
     this.notify();
-    const result = this.watchAsyncActivation(
-      id,
-      activated,
-      scopedApp,
-      generation,
-      restoreDisplaced,
-    );
+    const result = this.watchAsyncActivation(id, activated, app, generation, restoreDisplaced);
     if (!result) return true;
     this.trackActivationResult(id, result);
     return result;
@@ -349,12 +561,13 @@ export class PluginManager {
       try {
         // Tear down any partial mount. Plugin teardown is written to be safe to
         // run even when nothing was mounted.
-        plugin.deactivate(app);
+        plugin.deactivate(this.scopeAppToPlugin(app, id));
       } catch (deactivateError) {
         console.warn(`Plugin '${id}' threw while reverting a failed activation.`, deactivateError);
       }
     }
-    unregisterAssistantToolsByOwner(id);
+    releaseOwnedRegistrations(id);
+    this.clearUrlParameters(id, app, true);
     this.notify();
     return true;
   }
@@ -372,10 +585,14 @@ export class PluginManager {
     try {
       plugin.deactivate(this.scopeAppToPlugin(app, id));
     } finally {
-      unregisterAssistantToolsByOwner(id);
+      // Invalidate the activation before releasing owned registrations so an
+      // `onClose` callback fired during panel cleanup fails `canAddControl` and
+      // cannot re-register orphaned surfaces under the deactivated plugin.
       this.active.delete(id);
       this.nextActivationGeneration(id);
       this.activationResults.delete(id);
+      releaseOwnedRegistrations(id);
+      this.clearUrlParameters(id, app);
       this.notify();
     }
   }
@@ -537,17 +754,39 @@ export class PluginManager {
   ): void {
     const restorePass = ++this.restorePass;
     const renderer = app.getMapRenderer?.() ?? "maplibre";
+    const pendingSessions = new Set<string>();
     // A new map took down every live control with the old one, so reactivate
     // from scratch. A swap and back (MapLibre to Mapbox to MapLibre) before
     // the middle map restored lands on the same renderer kind, so the kind
     // alone cannot tell; the caller says when the map itself was replaced.
     if (this.renderer !== null && (renderer !== this.renderer || options.mapReplaced)) {
-      for (const id of Array.from(this.active)) this.deactivate(id, app);
+      for (const id of Array.from(this.active)) {
+        const restartPendingSession =
+          Boolean(this.plugins.get(id)?.sessionScoped) &&
+          this.activationResults.has(id) &&
+          this.supportsEngine(id, app);
+        if (restartPendingSession) pendingSessions.add(id);
+        // A session-scoped plugin owns no map controls, so the new map does
+        // not need it rebuilt (and the saved project would not bring it back).
+        if (restartPendingSession || !this.keepsSessionActivation(id, app)) {
+          try {
+            this.deactivate(id, app);
+          } catch (error) {
+            console.warn(
+              `[GeoLibre] Plugin '${id}' threw while deactivating during renderer swap.`,
+              error,
+            );
+          }
+        }
+      }
     }
     this.renderer = renderer;
     this.deferredState = state;
     this.deferredActive.clear();
-    const requestedActive = state?.activePluginIds ?? Array.from(this.defaultActive);
+    const requestedActive = [
+      ...(state?.activePluginIds ?? Array.from(this.defaultActive)),
+      ...pendingSessions,
+    ];
     const targetActive = new Set<string>();
     const exclusiveTargets = new Map<string, string>();
     for (const id of requestedActive) {
@@ -609,11 +848,19 @@ export class PluginManager {
     // Deactivate first so plugins that should be inactive tear down their live
     // controls before we touch positions or settings. This keeps the order of
     // operations from rebuilding a control only to remove it on the next pass.
+    // A session-scoped plugin the project does not list stays as it is.
     for (const id of Array.from(this.active)) {
-      if (targetActive.has(id)) continue;
+      if (targetActive.has(id) || this.keepsSessionActivation(id, app)) continue;
       const plugin = this.plugins.get(id);
       if (!plugin) continue;
-      this.deactivate(id, app);
+      try {
+        this.deactivate(id, app);
+      } catch (error) {
+        console.warn(
+          `[GeoLibre] Plugin '${id}' threw while deactivating during project restore.`,
+          error,
+        );
+      }
       changed = true;
     }
 
@@ -628,10 +875,14 @@ export class PluginManager {
       const defaultPosition = this.defaultMapControlPositions.get(id);
       const targetPosition = state?.mapControlPositions[id] ?? defaultPosition;
       if (targetPosition && plugin.setMapControlPosition) {
-        const currentPosition = plugin.getMapControlPosition?.();
-        if (currentPosition !== targetPosition) {
-          const updated = plugin.setMapControlPosition(scopedApp, targetPosition);
-          if (updated !== false) changed = true;
+        try {
+          const currentPosition = plugin.getMapControlPosition?.();
+          if (currentPosition !== targetPosition) {
+            const updated = plugin.setMapControlPosition(scopedApp, targetPosition);
+            if (updated !== false) changed = true;
+          }
+        } catch (error) {
+          console.warn(`[GeoLibre] Plugin '${id}' threw while restoring control position.`, error);
         }
       }
 
@@ -644,18 +895,29 @@ export class PluginManager {
         plugin.applyProjectState &&
         (hasSetting || options.resetMissingSettings || plugin.clearsStateOnProjectLoad)
       ) {
-        const updated = plugin.applyProjectState(
-          scopedApp,
-          hasSetting ? state.settings[id] : undefined,
-        );
-        if (updated !== false) changed = true;
+        try {
+          const updated = plugin.applyProjectState(
+            scopedApp,
+            hasSetting ? state.settings[id] : undefined,
+          );
+          if (updated !== false) changed = true;
+        } catch (error) {
+          console.warn(`[GeoLibre] Plugin '${id}' threw while restoring project state.`, error);
+        }
       }
+      // A newer project can retain this plugin's preferences without supplying
+      // new settings. Retarget only after resets/current settings have won.
+      this.lazyPlugins.get(id)?.retargetRestore(scopedApp);
     }
 
     for (const id of targetActive) {
       if (this.active.has(id)) continue;
       const plugin = this.plugins.get(id);
       if (!plugin || this.activating.has(id)) continue;
+      // As `activate` does: a plugin restored straight into an active state
+      // (a project opened on an engine whose map is ready at once, such as
+      // the globe) still needs its lazily loaded stylesheet.
+      this.notifyBeforeActivate(id);
       const generation = this.nextActivationGeneration(id);
       const scopedApp = scopeForRestore(id, true);
       this.activating.add(id);
@@ -663,13 +925,19 @@ export class PluginManager {
       try {
         activated = plugin.activate(scopedApp);
       } catch (error) {
-        unregisterAssistantToolsByOwner(id);
-        throw error;
+        console.warn(
+          `[GeoLibre] Plugin '${id}' threw while activating during project restore.`,
+          error,
+        );
+        releaseOwnedRegistrations(id);
+        this.clearUrlParameters(id, app, true);
+        continue;
       } finally {
         this.activating.delete(id);
       }
       if (activated === false) {
-        unregisterAssistantToolsByOwner(id);
+        releaseOwnedRegistrations(id);
+        this.clearUrlParameters(id, app, true);
         continue;
       }
       this.active.add(id);
@@ -677,7 +945,7 @@ export class PluginManager {
       // Restoring a saved project re-activates plugins the same way the user
       // would, so an async mount that later fails (e.g. a stale chunk after a
       // redeploy) must roll back here too, not just from activate().
-      const result = this.watchAsyncActivation(id, activated, scopedApp, generation);
+      const result = this.watchAsyncActivation(id, activated, app, generation);
       if (result) this.trackActivationResult(id, result);
     }
 
@@ -714,6 +982,8 @@ export class PluginManager {
  * applies.
  */
 interface ScopeAppOptions {
+  /** Host helpers can use controls supported beyond their plugin panel's engines. */
+  hostHelper?: boolean;
   canAddControl?: () => boolean;
   /**
    * Called with every control a plugin adds through `addMapControl` while the
@@ -733,6 +1003,18 @@ interface ScopeAppOptions {
    * callable by the assistant until the plugin is unregistered.
    */
   assistantTools?: boolean;
+  /**
+   * The plugin's registered name, injected into `registerMenuContribution` so
+   * the host can title the plugin's submenu without a registry lookup.
+   */
+  pluginName?: string;
+  /**
+   * Whether the plugin is active or activating. Menu contributions are only
+   * accepted then: a restore callback can run for a plugin that stays inactive
+   * (`applyProjectState`), and its contributions would otherwise linger, since
+   * cleanup runs on deactivation.
+   */
+  isLive?: () => boolean;
 }
 
 function scopeAppToPlugin(
@@ -740,9 +1022,18 @@ function scopeAppToPlugin(
   pluginId: string,
   options: ScopeAppOptions = {},
 ): GeoLibreAppAPI {
-  const { onControlAdded, onRightPanelOpened, assistantTools = false, canAddControl } = options;
+  const {
+    onControlAdded,
+    onRightPanelOpened,
+    assistantTools = false,
+    canAddControl,
+    pluginName,
+    isLive,
+  } = options;
   const register = app.registerToolbarMenu;
+  const registerContribution = app.registerMenuContribution;
   const registerRightPanel = app.registerRightPanel;
+  const registerFloatingPanel = app.registerFloatingPanel;
   const activatePlugin = app.activatePlugin;
   const deactivatePlugin = app.deactivatePlugin;
   const hasAssistantRegistration = Boolean(
@@ -752,10 +1043,23 @@ function scopeAppToPlugin(
     !canAddControl &&
     !hasAssistantRegistration &&
     !register &&
+    !registerContribution &&
+    !registerRightPanel &&
+    !registerFloatingPanel &&
+    !app.unregisterMenuContribution &&
+    !app.registerFileHandler &&
+    !app.unregisterFileHandler &&
     !onControlAdded &&
     !onRightPanelOpened &&
     !activatePlugin &&
-    !deactivatePlugin
+    !deactivatePlugin &&
+    !app.credentials &&
+    !app.readAllowedFile &&
+    !app.onTimelineChange &&
+    !app.setTimelineTime &&
+    !app.setTimelinePlaying &&
+    !app.setDeckLayers &&
+    !app.registerMapProtocol
   )
     return app;
 
@@ -785,6 +1089,92 @@ function scopeAppToPlugin(
     }
   }
 
+  // A plugin that is no longer live (say a timer it never cleared) cannot move
+  // the shared timeline.
+  if (app.setTimelineTime) {
+    const moveTimeline = app.setTimelineTime;
+    scoped.setTimelineTime = (time) => (isLive?.() === false ? false : moveTimeline(time));
+  }
+  if (app.setTimelinePlaying) {
+    const setPlaying = app.setTimelinePlaying;
+    scoped.setTimelinePlaying = (playing) => (isLive?.() === false ? false : setPlaying(playing));
+  }
+  if (app.onTimelineChange) {
+    // Same host-side owner injection as registerToolbarMenu, so the host can
+    // drop a plugin's timeline listeners when it deactivates. A plugin that is
+    // not live gets a no-op unsubscribe instead of a stale subscription. The
+    // timeline is renderer-independent, so like the timeline writes this gates
+    // on liveness only, not on canAddControl's engine check.
+    const subscribe = app.onTimelineChange as (
+      listener: (state: GeoLibreTimelineState) => void,
+      ownerPluginId: string,
+    ) => () => void;
+    scoped.onTimelineChange = (listener) =>
+      isLive?.() === false ? () => {} : subscribe(listener, pluginId);
+  }
+
+  if (app.setDeckLayers) {
+    // Plugin deck layers go on the host's single shared interleaved overlay,
+    // keyed by plugin id so one plugin's list never replaces another's. Same
+    // host-side owner injection and liveness gate as menu contributions;
+    // releaseOwnedRegistrations clears a plugin's layers when it stops.
+    const setLayersWithOwner = app.setDeckLayers as (
+      layers: Parameters<NonNullable<GeoLibreAppAPI["setDeckLayers"]>>[0],
+      ownerPluginId: string,
+    ) => void;
+    scoped.setDeckLayers = (layers) => {
+      if (canAddControl?.() === false || isLive?.() === false) return;
+      setLayersWithOwner(layers, pluginId);
+    };
+  }
+
+  if (app.registerMapProtocol) {
+    // The protocol registry is renderer-independent, so like the timeline this
+    // gates on liveness only, not on canAddControl's engine check: a plugin
+    // that stays active through a renderer swap can still register.
+    const registerProtocol = app.registerMapProtocol;
+    scoped.registerMapProtocol = (scheme, load) => {
+      if (isLive?.() === false) {
+        throw new Error("Map protocols can only be registered by an active plugin.");
+      }
+      const release = registerProtocol(scheme, load);
+      const protocols = ownedMapProtocols.get(pluginId) ?? new Set<() => void>();
+      ownedMapProtocols.set(pluginId, protocols);
+      const dispose = () => {
+        if (!protocols.delete(dispose)) return;
+        if (protocols.size === 0) ownedMapProtocols.delete(pluginId);
+        release();
+      };
+      protocols.add(dispose);
+      return dispose;
+    };
+  }
+
+  if (app.credentials) {
+    // The host's concrete impl takes the owner id as a trailing argument (see
+    // lib/plugin-credentials.ts); plugins only ever pass `name`.
+    const credentials = app.credentials as unknown as {
+      get(name: string, ownerPluginId: string): string;
+      set(name: string, value: string, ownerPluginId: string): boolean;
+      location(): GeoLibreCredentialLocation;
+    };
+    scoped.credentials = {
+      get: (name) => credentials.get(name, pluginId),
+      set: (name, value) => credentials.set(name, value, pluginId),
+      location: () => credentials.location(),
+    };
+  }
+
+  if (app.readAllowedFile) {
+    // Same host-side owner injection as credentials: the host impl takes the
+    // owner id as a trailing argument, so a plugin reads only its own allowlist.
+    const readWithOwner = app.readAllowedFile as unknown as (
+      path: string,
+      ownerPluginId: string,
+    ) => Promise<string>;
+    scoped.readAllowedFile = (path) => readWithOwner(path, pluginId);
+  }
+
   if (register) {
     // The public `registerToolbarMenu` is single-arg; the host's concrete impl
     // accepts an owner id as a second argument (see toolbar-menu-registry). Cast
@@ -797,11 +1187,58 @@ function scopeAppToPlugin(
       canAddControl?.() === false ? () => {} : registerWithOwner(menu, pluginId);
   }
 
+  if (registerContribution) {
+    // Same host-side owner injection as registerToolbarMenu, plus the plugin's
+    // name so the host can title the submenu it nests the items under.
+    const registerContributionWithOwner = registerContribution as (
+      contribution: GeoLibreMenuContribution,
+      ownerPluginId: string,
+      ownerPluginName?: string,
+    ) => () => void;
+    scoped.registerMenuContribution = (contribution) =>
+      canAddControl?.() === false || isLive?.() === false
+        ? () => {}
+        : registerContributionWithOwner(contribution, pluginId, pluginName);
+  }
+  if (app.unregisterMenuContribution) {
+    // Scoped too, so a plugin can only remove contributions it owns.
+    const unregisterContribution = app.unregisterMenuContribution as (
+      id: string,
+      ownerPluginId: string,
+    ) => void;
+    scoped.unregisterMenuContribution = (id) => unregisterContribution(id, pluginId);
+  }
+
+  if (app.registerFileHandler) {
+    // Same host-side owner injection and liveness gate as menu contributions: a
+    // plugin that stays inactive must not start receiving dropped files.
+    const registerHandlerWithOwner = app.registerFileHandler as (
+      handler: GeoLibreFileHandler,
+      ownerPluginId: string,
+    ) => () => void;
+    scoped.registerFileHandler = (handler) =>
+      canAddControl?.() === false || isLive?.() === false
+        ? () => {}
+        : registerHandlerWithOwner(handler, pluginId);
+  }
+  if (app.unregisterFileHandler) {
+    // Scoped too, so a plugin can only remove handlers it owns.
+    const unregisterHandler = app.unregisterFileHandler as (
+      id: string,
+      ownerPluginId: string,
+    ) => void;
+    scoped.unregisterFileHandler = (id) => unregisterHandler(id, pluginId);
+  }
+
   if (registerRightPanel) {
+    const registerRightPanelWithOwner = registerRightPanel as (
+      panel: GeoLibreRightPanelRegistration,
+      ownerPluginId: string,
+    ) => () => void;
     scoped.registerRightPanel = (panel) =>
       canAddControl?.() === false
         ? () => {}
-        : registerRightPanel(
+        : registerRightPanelWithOwner(
             panel.deactivatePluginOnClose
               ? {
                   ...panel,
@@ -809,12 +1246,30 @@ function scopeAppToPlugin(
                     try {
                       panel.onExplicitClose?.();
                     } finally {
-                      if (deactivatePlugin) setTimeout(() => deactivatePlugin(pluginId), 0);
+                      // A plugin's own deactivate() closes its panel too, and a
+                      // renderer swap re-activates it before this timer fires.
+                      // That deactivation's scope has gone stale by then, so
+                      // only a close of the live activation deactivates.
+                      if (deactivatePlugin)
+                        setTimeout(() => {
+                          if (canAddControl?.() === false) return;
+                          deactivatePlugin(pluginId);
+                        }, 0);
                     }
                   },
                 }
               : panel,
+            pluginId,
           );
+  }
+
+  if (registerFloatingPanel) {
+    const registerFloatingPanelWithOwner = registerFloatingPanel as (
+      panel: GeoLibreFloatingPanelRegistration,
+      ownerPluginId: string,
+    ) => () => void;
+    scoped.registerFloatingPanel = (panel) =>
+      canAddControl?.() === false ? () => {} : registerFloatingPanelWithOwner(panel, pluginId);
   }
 
   if (app.addMapControl && (onControlAdded || canAddControl)) {

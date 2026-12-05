@@ -87,16 +87,22 @@ export {
 } from "./cog-dem-source";
 export {
   registerPMTilesArchive,
+  registerPMTilesSource,
+  registerPMTilesRangeSource,
+  getRegisteredPMTilesArchive,
   unregisterPMTilesArchive,
+  unregisterPMTilesSource,
   ensureRemotePMTilesArchive,
-} from "./layer-sync";
+} from "./pmtiles-archive";
 export { readRemotePMTilesInfo, readPMTilesArchiveInfo } from "./pmtiles-layer";
 // Style engine outputs (standard MapLibre style-spec objects).
 export {
   fillPaint,
+  fillOutlineDrawn,
   linePaint,
   circlePaint,
   heatmapPaint,
+  heatmapWeightMax,
   clusterCirclePaint,
   fillExtrusionPaint,
   rasterPaint,
@@ -158,6 +164,7 @@ export {
   getOfflineBasemapStyle,
   isOfflineBasemapSentinel,
   registerOfflineBasemapStyle,
+  registerPersistentOfflineBasemapStyle,
   OFFLINE_BASEMAP_SENTINEL_PREFIX,
   PROTOMAPS_FLAVORS,
   type ProtomapsBasemapStyleOptions,
@@ -170,3 +177,16 @@ export {
   type FeatureSelectionShape,
 } from "./feature-selection";
 export { isPlaceholderLayer, placeholderMessage } from "./placeholders";
+export { identifyStyleLayerIds } from "./identify-layer-ids";
+export { styleLayerZoomRange } from "./layer-sync";
+export { createIdentifyPopupElement, type IdentifyPopupOptions } from "./feature-popup";
+export { createBlankMapStyle, resolveMapStyle } from "./basemap-style";
+export { classifyLayer, layerKindSupport } from "./layer-kind";
+export { MAPLIBRE_SUPPORTED_LAYER_KINDS } from "./maplibre-layer-kinds";
+export {
+  StreamingLayerController,
+  type StreamingConnectionStatus,
+  type StreamingLayerControllerCallbacks,
+  type StreamingSubscriptionHandle,
+  type StreamingTransportAdapters,
+} from "./streaming-controller";

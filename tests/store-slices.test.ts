@@ -38,6 +38,7 @@ function uiSetterCalls(layerId: string): Array<[string, () => void]> {
   const rerun: ProcessingRerunRequest = { kind: "vector", toolId: "buffer", parameters: {} };
   return [
     ["setProcessingOpen", () => store().setProcessingOpen(true)],
+    ["setOgcProcessesOpen", () => store().setOgcProcessesOpen(true)],
     ["setProcessingInitialTool", () => store().setProcessingInitialTool("slope")],
     ["setConversionOpen", () => store().setConversionOpen("vector-to-vector")],
     ["setVectorToolOpen", () => store().setVectorToolOpen("buffer")],
@@ -50,10 +51,16 @@ function uiSetterCalls(layerId: string): Array<[string, () => void]> {
     ["setGeocodeOpen", () => store().setGeocodeOpen(true)],
     ["setSqlWorkspaceOpen", () => store().setSqlWorkspaceOpen(true)],
     ["setLoadEditorFeaturesOpen", () => store().setLoadEditorFeaturesOpen(true, layerId)],
+    ["setPerFeatureExportOpen", () => store().setPerFeatureExportOpen(true, layerId)],
     ["setPythonConsoleOpen", () => store().setPythonConsoleOpen(true)],
     ["setNotebookOpen", () => store().setNotebookOpen(true)],
     ["setAssistantOpen", () => store().setAssistantOpen(true)],
     ["setAttributeTableOpen", () => store().setAttributeTableOpen(true)],
+    [
+      "setAttributeTableDrafts",
+      () => store().setAttributeTableDrafts(layerId, { "0": { name: "edited" } }),
+    ],
+    ["requestAttributeTableEdit", () => store().requestAttributeTableEdit(layerId)],
     ["setRasterAttributeTableOpen", () => store().setRasterAttributeTableOpen(true)],
     ["setDashboardOpen", () => store().setDashboardOpen(true)],
     ["setStorymapPanelOpen", () => store().setStorymapPanelOpen(true)],
@@ -69,6 +76,7 @@ function uiSetterCalls(layerId: string): Array<[string, () => void]> {
     ["setSelectByLocationOpen", () => store().setSelectByLocationOpen(true, layerId)],
     ["setProcessingRerun", () => store().setProcessingRerun(rerun)],
     ["setZoomToSelectedFeature", () => store().setZoomToSelectedFeature(true)],
+    ["setShowEdgeLengths", () => store().setShowEdgeLengths(true)],
     ["setCollaborateDialogOpen", () => store().setCollaborateDialogOpen(true)],
   ];
 }
@@ -98,6 +106,8 @@ describe("app store undo history after the slice split", () => {
     const snapshot = partializeHistory(store());
     assert.equal("ui" in snapshot, false);
     assert.deepEqual(Object.keys(snapshot).sort(), [
+      "appParameters",
+      "basemapLabelLanguage",
       "basemapOpacity",
       "basemapStyleUrl",
       "basemapVisible",
@@ -105,7 +115,9 @@ describe("app store undo history after the slice split", () => {
       "comments",
       "layerGroups",
       "layers",
+      "legend",
       "storymap",
+      "widgets",
     ]);
   });
 
@@ -123,6 +135,27 @@ describe("app store undo history after the slice split", () => {
     }
     // Every ui field is exercised, so a flag added later is covered too.
     assert.deepEqual([...touched].sort(), Object.keys(store().ui).sort());
+  });
+
+  it("drops attribute drafts of a layer that undo removes", () => {
+    const added = store().addGeoJsonLayer("B", emptyFC);
+    store().setAttributeTableDrafts(added, { "0": { name: "edited" } });
+    store().setAttributeTableDrafts(layerId, { "0": { name: "kept" } });
+    undo();
+    assert.equal(
+      store().layers.some((layer) => layer.id === added),
+      false,
+    );
+    assert.deepEqual(Object.keys(store().ui.attributeTableDrafts), [layerId]);
+  });
+
+  it("opens the attribute table for an edit request and clears only the request", () => {
+    store().requestAttributeTableEdit(layerId);
+    assert.equal(store().ui.attributeTableOpen, true);
+    assert.equal(store().ui.attributeTableEditLayerId, layerId);
+    store().requestAttributeTableEdit(null);
+    assert.equal(store().ui.attributeTableOpen, true);
+    assert.equal(store().ui.attributeTableEditLayerId, null);
   });
 
   it("never reverts dialog state on undo or redo", () => {
@@ -196,7 +229,6 @@ describe("app store undo history after the slice split", () => {
     store().toggleLayerGroupCollapsed(groupId);
     store().setMapView({ zoom: 9 });
     store().setPreferences({ ...store().preferences });
-    store().setLegend({ ...store().legend });
     store().setProjectName("Renamed project");
     store().setDashboardColumns(3);
     store().selectLayer(layerId);

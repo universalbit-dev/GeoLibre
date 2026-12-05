@@ -31,12 +31,13 @@ These are interactive panels provided by the MapLibre components plugin:
 | **Colorbar** | Display a continuous color scale for raster values. |
 | **Legend** | Show a legend describing the layers on the map. |
 | **HTML** | Display custom HTML content in an on-map panel. |
+| **Image** | Place images from `https://` URLs on the map, such as a logo, a north arrow, or a legend, in any corner. Each image has a title bar that folds it away, and a map can hold up to 20. |
 | **Measure** | Measure distances and areas interactively, with heading and terrain-aware 3D readouts. See [Measuring distance, area, and heading](#measuring-distance-area-and-heading). |
-| **Bookmark** | Save named map views and jump back to them. |
+| **Bookmark** | Save named map views and jump back to them. Bookmarks and their folders are saved in the project, so they travel with the file (bookmarks saved by older versions in this browser are copied into the first project you open that has none and saved there; the old browser copy is left in place but no longer updated). |
 | **Minimap** | Show an overview map of the current extent. |
 | **View State** | Read and edit the exact center, zoom, bearing, and pitch. |
 
-The **Print Layout** composer lives under the [Project menu](projects.md#print).
+The **Print Layout** composer lives under the Project menu; see [Print Layout](print-layout.md).
 
 !!! note "Control position"
     Plugin-backed controls can be positioned in any map corner. For plugins that support it, set the corner from the [Plugins menu](plugins.md) (top left, top right, bottom left, or bottom right).
@@ -49,7 +50,7 @@ The **Print Layout** composer lives under the [Project menu](projects.md#print).
 
 **Exact segment** is the keyboard route to the same thing: type a length and a bearing and click **Add** to extend the measurement by a segment of exactly those dimensions, instead of clicking for it. Useful for retracing a deed description or a survey traverse.
 
-Beyond distance and area, the panel adds two further sections:
+Beyond distance and area, the panel adds further readouts:
 
 - **Heading** — the direction of the measured line, as degrees plus a 16-point compass label (for example `310° NW`). This is a true great-circle initial bearing, not the angle the line makes on screen: on a Mercator map Washington to London *looks* due east, while the real initial bearing is about 50°. On a path with more than two points, the heading is the overall first-to-last direction rather than one row per segment.
 - **Final heading** — the bearing arriving at the far end. A great circle changes direction along its length, so this row appears only on lines long enough for the convergence to reach a degree; short measurements stay a single row.
@@ -98,8 +99,15 @@ The same **Quick analysis** submenu also appears in each vector layer's actions 
 - **Radius** is one of the three presets, from 2 km to 15 km. The underlying tool accepts anything from 100 m up to a 50 km ceiling.
 - **The result is an image overlay layer** named `Viewshed (5 km)` or similar, so it gets opacity, reordering, zoom-to, and removal like any other layer, and it is saved with the project.
 
+- **Earth curvature and refraction** are modelled by default. Each elevation is lowered by the apparent drop `d²(1 - k) / 2R` before its slope from the observer is compared, where `d` is the distance, `k` the refraction coefficient (default 0.13) and `R` the Earth radius (default 6,371 km). From a 1.8 m eye over flat ground that puts the horizon about 5.1 km away; at the 50 km ceiling the drop reaches roughly 170 m. Untick **Viewshed: Earth curvature and refraction** in the Quick analysis menu for the flat-Earth answer.
+- **The curvature settings are shared with Line of sight.** The [Line of sight](#line-of-sight-between-two-points) panel edits the same switch plus the **Refraction coefficient** and **Earth radius (km)**, so both tools always agree on what is over the horizon. The settings are remembered on this device and are not saved with a project; each viewshed layer records the values it was computed with in its metadata.
+
 !!! note "What the quick viewshed does not model"
-    Earth curvature and atmospheric refraction are ignored. Over a few kilometres that is immaterial, but at the 50 km ceiling the curvature drop alone reaches roughly 180 m — enough to matter for a radio line-of-sight study, if not for "what can I see from this overlook". The public terrain tiles are also a global, generalized elevation model rather than a survey-grade DEM. For a rigorous analysis against your own DEM and your own station points, use the **Viewshed** tool under [Processing → Whitebox Toolbox](processing.md#whitebox-toolbox), which this quick action deliberately does not replace.
+    The public terrain tiles are a global, generalized elevation model rather than a survey-grade DEM, and they know nothing about buildings or trees. For a rigorous analysis against your own DEM and your own station points, use the **Viewshed** tool under [Processing → Whitebox Toolbox](processing.md#whitebox-toolbox), which this quick action deliberately does not replace.
+
+### Line of sight between two points
+
+**Quick analysis → Line of sight from here** opens a panel that draws the sight line from the clicked observer to a second clicked target, split into visible and obstructed stretches, with the first obstruction, the highest point, and an elevation profile. **Observer height (m)** and **Target height (m)** set the eye and the target top above the ground. With **Earth curvature and refraction** ticked, the panel also shows the **Refraction coefficient** (default 0.13; 0 is no refraction, around 0.25 is common for microwave radio) and the **Earth radius (km)**. These are the same settings the viewshed uses.
 
 ## Camera, overlay, and recording tools
 
@@ -109,7 +117,7 @@ The Controls menu also carries tools that move the camera, drape live data over 
 | --- | --- |
 | **Sun** | Simulate the sun's position and the day/night terminator for any date and time. |
 | **Weather** | Overlay near-realtime **Clouds** (NASA satellite imagery, animated day by day) and **Precipitation** (RainViewer radar, animated over roughly the last two hours). |
-| **Gridlines** | Draw a coordinate grid with edge labels, including a UTM easting/northing mode. |
+| **Gridlines** | Draw a coordinate grid with edge labels, including a UTM easting/northing mode and an MGRS/USNG mode (grid zones with the Norway and Svalbard exceptions, lettered 100 km squares, then 10 km and 1 km lines as you zoom in). |
 | **Spinning Globe** | Slowly rotate the globe, optionally bounded to a region. |
 | **Route Animation** | Animate a marker along a line layer with play/pause, speed, a trail, and camera follow. |
 | **Flight Simulator** | Fly over terrain and 3D layers with continuous keyboard controls. |
@@ -144,12 +152,14 @@ Comments are stored in the `.geolibre.json` file, so they travel with a shared o
 **Controls → GPS Tracking...** follows a live position on the map, records a track log, and can digitize new features straight from the feed. Pick one of two entries under **Position source**:
 
 - **This device** — the browser or OS geolocation API. This is the default and needs no extra hardware.
-- **NMEA receiver (serial or Bluetooth)** — an external GPS/GNSS receiver, for survey-grade or high-rate positions. Choose a baud rate and use **Connect serial** or **Connect Bluetooth**; the dialog then reports the device name and a running count of parsed sentences and fixes.
+- **NMEA receiver (serial, Bluetooth, or TCP)**: an external GPS/GNSS receiver, for survey-grade or high-rate positions. In a Chromium browser, choose a baud rate and use **Connect serial** or **Connect Bluetooth**; in the packaged desktop and mobile apps, connect natively over Bluetooth or **TCP (network)** (including `gpsd`). Once connected, the dialog reports the device name and a running count of parsed sentences and fixes.
 
-!!! note "NMEA needs a Chromium browser"
-    Reading a receiver uses the Web Serial and Web Bluetooth APIs, which Chromium browsers such as Chrome and Edge provide but Firefox and Safari do not. Most Bluetooth GPS receivers speak *classic* Bluetooth rather than Bluetooth Low Energy: pair those in your operating system's settings and they appear here as a serial port. Use **Connect Bluetooth** only for Bluetooth Low Energy receivers.
+!!! note "NMEA in browsers vs packaged apps"
+    In the web build, reading a receiver uses the Web Serial and Web Bluetooth APIs, which Chromium browsers such as Chrome and Edge provide but Firefox and Safari do not. Most Bluetooth GPS receivers speak *classic* Bluetooth rather than Bluetooth Low Energy: pair those in your operating system's settings and they appear here as a serial port. Use **Connect Bluetooth** only for Bluetooth Low Energy receivers. Raw TCP sockets are not available in browsers.
 
-**Controls → Field Collection...** is the related tool for capturing observations against a custom form. See [Features](../features.md#field-data-collection).
+In the Android app the receiver is read natively with no Chromium requirement: pick a paired receiver (classic SPP or paired BLE) from **Paired receiver**, press **Scan for BLE receivers** for unpaired BLE receivers (Nordic UART, u-blox SPS, HM-10), or connect over **TCP (network)**. Android Bluetooth receivers (both SPP and BLE) can also receive RTK corrections from an NTRIP caster; see [RTK corrections](field-collection.md#rtk-corrections-ntrip). Desktop builds (outside the Mac App Store) also support native BLE scanning, and all desktop and mobile apps support **TCP (network)** streams.
+
+Start GPS to follow your position, record a track log and save it as a layer or export it as GPX or GeoJSON, and capture points where you stand. **Controls → Field Collection...** is the related tool for capturing point, line, and polygon observations against a custom form. See [GPS Tracking & Field Collection](field-collection.md) for both.
 
 ## Map navigation basics
 

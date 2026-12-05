@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page } from "./test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -42,6 +42,12 @@ async function dropGeoJson(page: Page, name: string, text: string): Promise<void
  * serialized into the `.geolibre.json` project).
  */
 test("groups a layer and persists the folder across save and reopen", async ({ page }) => {
+  // Two full app loads plus a save/reopen round trip: on CI this takes 44-58s
+  // when it passes, so the default 60s budget fails it on a slower runner.
+  // A timeout of 0 means none (`--debug`), which must stay unlimited, and a
+  // larger override (`--timeout=...`) must not be shortened.
+  const { timeout } = test.info();
+  if (timeout > 0) test.setTimeout(Math.max(timeout, 120_000));
   await page.addInitScript(() => {
     delete (window as unknown as Record<string, unknown>).showSaveFilePicker;
     delete (window as unknown as Record<string, unknown>).showOpenFilePicker;
@@ -95,8 +101,8 @@ test("groups a layer and persists the folder across save and reopen", async ({ p
     await waitForMap(page);
     const chooserPromise = page.waitForEvent("filechooser");
     await page.getByRole("button", { name: "Project" }).click();
-    await page.getByRole("menuitem", { name: "Open From" }).click();
-    await page.getByRole("menuitem", { name: "File..." }).click();
+    await page.getByRole("menuitem", { name: "Open from" }).click();
+    await page.getByRole("menuitem", { name: "File…" }).click();
     const chooser = await chooserPromise;
     await chooser.setFiles(savedPath);
 

@@ -12,7 +12,7 @@ import type { ExperienceLevel, UiProfileSettings } from "../hooks/useDesktopSett
 export type ComplexityTier = "basic" | "intermediate" | "advanced";
 
 /**
- * Plugins toggled from other menus (Effects/Directions/Reverse Geocode via the
+ * Plugins toggled from other menus (Effects/Directions/Reverse Geocode/Layer Control via the
  * Controls menu, deck.gl viz via Add Data), so they are excluded from the
  * Plugins menu and from the UI-profile plugin lists. Keep in sync with
  * `PluginsMenu`'s skip list. Literal ids (mirroring `EFFECTS_PLUGIN_ID` etc.
@@ -24,6 +24,7 @@ export const MENU_MANAGED_PLUGIN_IDS = new Set<string>([
   "maplibre-gl-directions", // DIRECTIONS_PLUGIN_ID
   "maplibre-reverse-geocode", // REVERSE_GEOCODE_PLUGIN_ID
   "maplibre-deckgl-viz", // DECK_VIZ_PLUGIN_ID
+  "maplibre-layer-control", // LAYER_CONTROL_PLUGIN_ID
 ]);
 
 /** The plugin ids that participate in the UI profile (excludes the menu-managed
@@ -80,12 +81,20 @@ export const DATA_SOURCE_CATALOG: readonly DataSourceCatalogEntry[] = [
   },
   { id: "cad", section: "files", labelKey: "toolbar.item.cadLayer", tier: "intermediate" },
   { id: "gdb", section: "files", labelKey: "toolbar.item.gdbLayer", tier: "intermediate" },
+  { id: "vtpk", section: "files", labelKey: "toolbar.item.vtpkLayer", tier: "advanced" },
   { id: "photos", section: "files", labelKey: "toolbar.layerType.photos", tier: "intermediate" },
   { id: "gpx", section: "files", labelKey: "toolbar.layerType.gpx", tier: "intermediate" },
+  { id: "geopdf", section: "files", labelKey: "toolbar.layerType.geopdf", tier: "intermediate" },
   {
     id: "landxml",
     section: "files",
     labelKey: "toolbar.layerType.landxml",
+    tier: "advanced",
+  },
+  {
+    id: "indoorgml",
+    section: "files",
+    labelKey: "toolbar.layerType.indoorgml",
     tier: "advanced",
   },
   {
@@ -96,6 +105,12 @@ export const DATA_SOURCE_CATALOG: readonly DataSourceCatalogEntry[] = [
   },
   { id: "mbtiles", section: "files", labelKey: "toolbar.layerType.mbtiles", tier: "basic" },
   { id: "osm-pbf", section: "files", labelKey: "toolbar.item.osmPbfLayer", tier: "advanced" },
+  {
+    id: "spaceborne-lidar",
+    section: "files",
+    labelKey: "toolbar.item.spaceborneLidarLayer",
+    tier: "advanced",
+  },
   // Web services
   { id: "xyz", section: "webServices", labelKey: "toolbar.layerType.xyz", tier: "basic" },
   { id: "wcs", section: "webServices", labelKey: "toolbar.layerType.wcs", tier: "basic" },
@@ -107,6 +122,12 @@ export const DATA_SOURCE_CATALOG: readonly DataSourceCatalogEntry[] = [
     id: "ogc-features",
     section: "webServices",
     labelKey: "toolbar.layerType.ogcFeatures",
+    tier: "intermediate",
+  },
+  {
+    id: "ogc-coverages",
+    section: "webServices",
+    labelKey: "toolbar.layerType.ogcCoverages",
     tier: "intermediate",
   },
   {
@@ -126,6 +147,12 @@ export const DATA_SOURCE_CATALOG: readonly DataSourceCatalogEntry[] = [
     section: "webServices",
     labelKey: "toolbar.layerType.georss",
     tier: "intermediate",
+  },
+  {
+    id: "geoboundaries",
+    section: "webServices",
+    labelKey: "toolbar.layerType.geoBoundaries",
+    tier: "basic",
   },
   { id: "stac", section: "webServices", labelKey: "toolbar.item.stacLayer", tier: "advanced" },
   { id: "video", section: "webServices", labelKey: "toolbar.layerType.video", tier: "advanced" },
@@ -188,6 +215,12 @@ export const DATA_SOURCE_CATALOG: readonly DataSourceCatalogEntry[] = [
     tier: "advanced",
   },
   {
+    id: "mssql",
+    section: "databases",
+    labelKey: "toolbar.layerType.mssql",
+    tier: "advanced",
+  },
+  {
     id: "iceberg",
     section: "databases",
     labelKey: "toolbar.layerType.iceberg",
@@ -220,9 +253,12 @@ export const PLUGIN_TIERS: Record<string, ComplexityTier> = {
   "geolibre-us-federal-gis": "advanced",
   "geolibre-us-state-gis": "advanced",
   "geolibre-us-local-gis": "advanced",
+  "geolibre-india-gis": "advanced",
   "maplibre-gl-source-coop": "advanced",
+  "geolibre-s3-browser": "advanced",
   "maplibre-gl-huggingface": "advanced",
   "maplibre-gl-vantor": "advanced",
+  "maplibre-gl-usgs-dem": "advanced",
   "maplibre-gl-esri-wayback": "advanced",
   "maplibre-gl-geoagent": "advanced",
   "maplibre-samgeo": "advanced",
@@ -317,6 +353,12 @@ export const MENU_ITEM_CATALOG: readonly MenuItemCatalogEntry[] = [
     tier: "basic",
   },
   {
+    id: "project.saveLayerEdits",
+    menuId: "project",
+    labelKey: "toolbar.item.saveLayerEditsEllipsis",
+    tier: "intermediate",
+  },
+  {
     id: "project.duplicate",
     menuId: "project",
     labelKey: "toolbar.item.duplicate",
@@ -338,6 +380,30 @@ export const MENU_ITEM_CATALOG: readonly MenuItemCatalogEntry[] = [
     id: "project.exportHtml",
     menuId: "project",
     labelKey: "toolbar.item.exportHtmlEllipsis",
+    tier: "intermediate",
+  },
+  {
+    id: "project.exportLayerStyles",
+    menuId: "project",
+    labelKey: "toolbar.item.exportLayerStylesEllipsis",
+    tier: "intermediate",
+  },
+  {
+    id: "project.exportLayers",
+    menuId: "project",
+    labelKey: "toolbar.item.exportLayersEllipsis",
+    tier: "intermediate",
+  },
+  {
+    id: "project.exportGeojsonZip",
+    menuId: "project",
+    labelKey: "toolbar.item.exportGeojsonZipEllipsis",
+    tier: "intermediate",
+  },
+  {
+    id: "project.exportFeatureImages",
+    menuId: "project",
+    labelKey: "toolbar.item.exportFeatureImagesEllipsis",
     tier: "intermediate",
   },
   {
@@ -406,6 +472,18 @@ export const MENU_ITEM_CATALOG: readonly MenuItemCatalogEntry[] = [
     tier: "basic",
   },
   {
+    id: "edit.showEdgeLengths",
+    menuId: "edit",
+    labelKey: "toolbar.item.showEdgeLengths",
+    tier: "intermediate",
+  },
+  {
+    id: "edit.pinToCompare",
+    menuId: "edit",
+    labelKey: "toolbar.item.pinToCompare",
+    tier: "intermediate",
+  },
+  {
     id: "edit.exportSelection",
     menuId: "edit",
     labelKey: "toolbar.item.exportSelection",
@@ -432,6 +510,18 @@ export const MENU_ITEM_CATALOG: readonly MenuItemCatalogEntry[] = [
     tier: "intermediate",
   },
   {
+    id: "view.colorVision",
+    menuId: "view",
+    labelKey: "toolbar.item.colorVisionPreview",
+    tier: "intermediate",
+  },
+  {
+    id: "view.offscreenFeatureArrows",
+    menuId: "view",
+    labelKey: "toolbar.item.offscreenFeatureArrows",
+    tier: "intermediate",
+  },
+  {
     // "basic", not "advanced": this is the only control that switches the
     // primary map back to MapLibre, and a preset *hides* items above its tier
     // rather than disabling them. A beginner opening a project saved with
@@ -444,6 +534,12 @@ export const MENU_ITEM_CATALOG: readonly MenuItemCatalogEntry[] = [
     id: "view.renderingEngine",
     menuId: "view",
     labelKey: "toolbar.item.renderingEngine",
+    tier: "basic",
+  },
+  {
+    id: "view.touchUi",
+    menuId: "view",
+    labelKey: "settings.layout.touchUi",
     tier: "basic",
   },
   {
@@ -521,9 +617,21 @@ export const MENU_ITEM_CATALOG: readonly MenuItemCatalogEntry[] = [
     tier: "advanced",
   },
   {
+    id: "processing.ogcProcesses",
+    menuId: "processing",
+    labelKey: "toolbar.item.ogcProcesses",
+    tier: "advanced",
+  },
+  {
     id: "processing.modelBuilder",
     menuId: "processing",
     labelKey: "toolbar.item.modelBuilder",
+    tier: "advanced",
+  },
+  {
+    id: "processing.obiaWorkbench",
+    menuId: "processing",
+    labelKey: "toolbar.item.obiaWorkbench",
     tier: "advanced",
   },
   {
@@ -587,6 +695,12 @@ export const MENU_ITEM_CATALOG: readonly MenuItemCatalogEntry[] = [
     tier: "advanced",
   },
   // Controls — built-in map controls
+  {
+    id: "controls.layerControl",
+    menuId: "controls",
+    labelKey: "toolbar.plugin.maplibre-layer-control",
+    tier: "basic",
+  },
   {
     id: "controls.mapControl.navigation",
     menuId: "controls",
@@ -709,6 +823,12 @@ export const MENU_ITEM_CATALOG: readonly MenuItemCatalogEntry[] = [
     tier: "intermediate",
   },
   {
+    id: "controls.navigation",
+    menuId: "controls",
+    labelKey: "toolbar.item.navigation",
+    tier: "intermediate",
+  },
+  {
     id: "controls.reverseGeocode",
     menuId: "controls",
     labelKey: "toolbar.item.reverseGeocode",
@@ -728,6 +848,7 @@ export const MENU_ITEM_CATALOG: readonly MenuItemCatalogEntry[] = [
     tier: "intermediate",
   },
   { id: "controls.html", menuId: "controls", labelKey: "toolbar.item.html", tier: "advanced" },
+  { id: "controls.image", menuId: "controls", labelKey: "toolbar.item.image", tier: "advanced" },
   {
     id: "controls.measure",
     menuId: "controls",
@@ -795,6 +916,13 @@ export const MENU_ITEM_CATALOG: readonly MenuItemCatalogEntry[] = [
     menuId: "settings",
     labelKey: "settings.menu.environmentVariables",
     tier: "intermediate",
+  },
+  // S3 connections; advanced like the S3 Browser that uses them.
+  {
+    id: "settings.cloudStorage",
+    menuId: "settings",
+    labelKey: "settings.menu.cloudStorage",
+    tier: "advanced",
   },
   {
     id: "settings.managePlugins",

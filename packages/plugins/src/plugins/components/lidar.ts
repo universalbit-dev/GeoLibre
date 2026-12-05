@@ -1,7 +1,14 @@
 // The LiDAR point-cloud control, its store sync and project restore.
 // Split out of maplibre-components.ts (opengeos/GeoLibre#2633).
 
-import { DEFAULT_LAYER_STYLE, type GeoLibreLayer, useAppStore } from "@geolibre/core";
+import {
+  DEFAULT_LAYER_STYLE,
+  explainS3ReadError,
+  type GeoLibreLayer,
+  resolveReadableUrl,
+  unsignedSourceUrl,
+  useAppStore,
+} from "@geolibre/core";
 import type { LidarControl, LidarLayerAdapter } from "maplibre-gl-components";
 import type { LidarControlEventHandler, PointCloudInfo } from "maplibre-gl-lidar";
 import type { GeoLibreAppAPI, GeoLibreMapControlPosition } from "../../types";
@@ -29,8 +36,12 @@ const lidarControlPosition: GeoLibreMapControlPosition = "top-left";
 
 const LIDAR_SAMPLE_URL = "https://s3.amazonaws.com/hobu-lidar/autzen-classified.copc.laz";
 
+/** A USGS 3DEP Entwine Point Tile dataset, for trying the EPT path. */
+const LIDAR_EPT_SAMPLE_URL =
+  "https://s3-us-west-2.amazonaws.com/usgs-lidar-public/USGS_LPC_IL_4County_Cook_2017_LAS_2019/ept.json";
+
 const LIDAR_OPTIONS = {
-  title: "Add LiDAR Layer",
+  title: "Add LiDAR layer",
   collapsed: false,
   className: "geolibre-lidar-layer-control",
   panelWidth: 365,
@@ -45,10 +56,23 @@ const LIDAR_OPTIONS = {
   autoZoom: true,
   // Empty input; the sample point cloud is the explicit, opt-in way to load
   // one (replaces the former seedLidarDefaultUrl DOM injection).
-  sampleData: [{ label: "Autzen", url: LIDAR_SAMPLE_URL }],
+  sampleData: [
+    { label: "Autzen", url: LIDAR_SAMPLE_URL },
+    { label: "Cook County, IL (EPT)", url: LIDAR_EPT_SAMPLE_URL },
+  ],
   // The panel doubles as the Add LiDAR Layer dialog, so it stays open until
   // the user closes it; clicking the map must not collapse it.
   closeOnOutsideClick: false,
+  // GeoLibre owns the address bar and the camera: it keeps `lat`/`lon`/`zoom`
+  // in the web address and restores point clouds from the project
+  // (restoreLidarLayers). Left on, the control's onAdd read those host
+  // parameters as one of its own flat share links, which parse with pitch 0,
+  // bearing 0 and terrain off, so opening a 3D project with a LiDAR layer
+  // jumped the camera flat and turned its terrain off. Its share links would
+  // not open in GeoLibre either (`?url=` is the project URL here), so the
+  // panel's Share button goes too.
+  restoreFromUrl: false,
+  shareUrl: false,
 } satisfies ConstructorParameters<LidarControlConstructor>[0];
 
 let lidarControl: LidarControl | null = null;
@@ -120,16 +144,19 @@ export async function addLidarLayerFromUrl(
   } catch {
     // Reported below with the same message as a non-web scheme.
   }
-  if (protocol !== "https:" && protocol !== "http:") {
+  if (protocol !== "https:" && protocol !== "http:" && protocol !== "s3:") {
     throw new Error(
       app.translate?.("addData.lidar.errorUrl", "Enter a valid HTTP or HTTPS LiDAR URL.") ??
         "Enter a valid HTTP or HTTPS LiDAR URL.",
     );
   }
+  // `s3://` and private-bucket URLs stream through a presigned URL; the store
+  // layer keeps `url` (see createLidarStoreLayer).
+  const readableUrl = await resolveReadableUrl(url);
   const load = async () => {
     const opened = await openStandaloneLidarControl(app, { reveal: false });
     if (!opened || !lidarControl) return null;
-    const info = await lidarControl.loadPointCloud(url);
+    const info = await lidarControl.loadPointCloud(readableUrl);
     // maplibre-gl-lidar emits `load` synchronously before loadPointCloud
     // resolves, so the load handler has already added the store layer. Fail
     // loudly if an upgrade breaks that, rather than hand back a dangling id.
@@ -138,7 +165,100 @@ export async function addLidarLayerFromUrl(
     }
     return info.id;
   };
+  try {
+    return await ((options.fit ?? true) ? load() : withLidarAutoZoomSuppressed(app, load));
+  } catch (error) {
+    // A bucket whose CORS rules block this origin fails as "Failed to fetch".
+    throw await explainS3ReadError(url, error, app.translate);
+  }
+}
+
+/**
+ * Load a point cloud held in memory (a Whitebox LiDAR tool's output) into the
+ * shared LiDAR control without revealing its panel. `fileName`'s extension
+ * picks the loader, so a `.copc.laz` name streams the cloud by octree node.
+ * The bytes stay reachable through the layer's `metadata.localBytesUrl` (see
+ * {@link retainLocalPointCloudBytes}), so the layer can be exported or fed to
+ * another tool.
+ *
+ * @param app - The GeoLibre app API.
+ * @param bytes - The LAS/LAZ/COPC file bytes, or a dropped file.
+ * @param options - `name` is the layer's display name, `fileName` the file
+ *   name the loader sees, and `fit: false` keeps the camera still. `signal`,
+ *   when given, is checked before the control opens, before the cloud loads
+ *   and once it has loaded; a cloud that finished loading after the abort is
+ *   removed again, so a caller whose project was replaced adds nothing.
+ * @returns The store layer id of the loaded point cloud, or null when the LiDAR
+ *   control could not be mounted.
+ * @throws When the point cloud fails to load, or with the signal's reason once
+ *   it is aborted.
+ */
+export async function addLidarLayerFromBytes(
+  app: GeoLibreAppAPI,
+  bytes: Uint8Array | File,
+  options: { name: string; fileName: string; fit?: boolean; signal?: AbortSignal },
+): Promise<string | null> {
+  const { signal } = options;
+  signal?.throwIfAborted();
+  // A dropped File loads as-is, so a large COPC streams without being copied.
+  const file =
+    bytes instanceof File && bytes.name === options.fileName
+      ? bytes
+      : new File([bytes as BlobPart], options.fileName);
+  const load = async () => {
+    const opened = await openStandaloneLidarControl(app, { reveal: false });
+    signal?.throwIfAborted();
+    if (!opened || !lidarControl) return null;
+    const info = await lidarControl.loadPointCloud(file);
+    const store = useAppStore.getState();
+    if (signal?.aborted) {
+      // The control listed the cloud as a layer of whatever project is open
+      // now; take it back out (the store sync unloads it from the control).
+      // A cloud the store never listed is unloaded from the control directly.
+      if (store.layers.some((layer) => layer.id === info.id)) store.removeLayer(info.id);
+      else if (hasLidarPointCloud(info.id)) lidarLayerAdapter?.removeLayer(info.id);
+      signal.throwIfAborted();
+    }
+    if (!store.layers.some((layer) => layer.id === info.id)) {
+      throw new Error(`The LiDAR control did not create a layer for ${options.fileName}.`);
+    }
+    store.updateLayer(info.id, { name: options.name });
+    return info.id;
+  };
   return (options.fit ?? true) ? load() : withLidarAutoZoomSuppressed(app, load);
+}
+
+/**
+ * Keep the bytes of every point cloud loaded from a `File` or `ArrayBuffer`
+ * (a tool output, or a file picked in the LiDAR panel) reachable as a blob URL
+ * on the layer's `metadata.localBytesUrl`. maplibre-gl-lidar reports such a
+ * cloud's source only as `"file"`, so without this the layer could not be
+ * exported or used as a Whitebox tool input. The project format drops
+ * `localBytesUrl` on save, as it does for File-loaded rasters. Like theirs,
+ * the URL is never revoked: removing a layer can be undone, and the restored
+ * record must still reach its bytes.
+ *
+ * @param control - The LiDAR control whose loads to watch.
+ */
+function retainLocalPointCloudBytes(control: LidarControl): void {
+  const loadPointCloud = control.loadPointCloud.bind(control);
+  // The panel's file picker calls `this.loadPointCloud(file)`, so an instance
+  // override covers it as well as addLidarLayerFromBytes.
+  control.loadPointCloud = async (...args: Parameters<LidarControl["loadPointCloud"]>) => {
+    const info = await loadPointCloud(...args);
+    const [source] = args;
+    if (typeof source !== "string") {
+      const store = useAppStore.getState();
+      const layer = store.layers.find((item) => item.id === info.id);
+      if (layer && !layer.metadata.localBytesUrl) {
+        const blob = source instanceof Blob ? source : new Blob([source]);
+        store.updateLayer(layer.id, {
+          metadata: { ...layer.metadata, localBytesUrl: URL.createObjectURL(blob) },
+        });
+      }
+    }
+    return info;
+  };
 }
 
 /** Safety net for {@link waitForPendingLidarRestores}: how long to wait for
@@ -242,6 +362,7 @@ async function openStandaloneLidarControl(
   // way; a freshly created control is hidden so it does not pop open on load.
   const reveal = options.reveal ?? true;
   if (
+    // eslint-disable-next-line local/no-renderer-kind-checks -- picks the engine's own adapter
     app.getMapRenderer?.() === "arcgis" &&
     !(await import("../arcgis-deck/control-adapter")).installArcgisDeckControls(app)
   )
@@ -261,6 +382,7 @@ async function openStandaloneLidarControl(
     lidarControlMounted = true;
   }
 
+  // engine-audit-allow: arcgis-null-map: only 2D maps need this projection guard; null is a no-op.
   ensureMercatorProjection(app.getMap?.() ?? app.getMapboxMap?.());
   startLidarThemeSync();
   refreshLidarMeasureMirror(app);
@@ -289,6 +411,18 @@ function lidarLayerUrl(layer: GeoLibreLayer): string | null {
   return typeof url === "string" && url ? url : null;
 }
 
+/** The store's LiDAR layers that are neither loaded nor queued to load. */
+function pendingLidarRestoreLayers(): GeoLibreLayer[] {
+  return useAppStore
+    .getState()
+    .layers.filter(
+      (layer) =>
+        isLidarControlLayer(layer) &&
+        !hasLidarPointCloud(layer.id) &&
+        !isLidarRestorePending(layer),
+    );
+}
+
 /** Whether a restore is already queued or in flight for this specific layer. */
 function isLidarRestorePending(layer: GeoLibreLayer): boolean {
   for (const queue of pendingLidarRestores.values()) {
@@ -311,21 +445,32 @@ function isLidarRestorePending(layer: GeoLibreLayer): boolean {
  * store after the first run's `pending` snapshot was taken still gets picked
  * up on the retry instead of `addTileToMap` reporting it as added while it
  * never actually streams.
+ *
+ * Args:
+ *   app: The GeoLibre app API.
+ *   options: `keepCamera` streams the clouds without the control flying the
+ *     camera to each one. Reopening a project (or re-initializing the map)
+ *     passes it so the saved view, pitch and bearing included, survives the
+ *     restore; adding a new layer leaves it off and flies to the data.
+ *
+ * Returns:
+ *   Resolves once every load is issued, or with `keepCamera` once they finish.
  */
-export async function restoreLidarLayers(app: GeoLibreAppAPI): Promise<void> {
+export async function restoreLidarLayers(
+  app: GeoLibreAppAPI,
+  options: { keepCamera?: boolean } = {},
+): Promise<void> {
+  if (options.keepCamera) {
+    // Check first so a project without LiDAR never mounts the control.
+    if (pendingLidarRestoreLayers().length === 0) return;
+    return withLidarAutoZoomSuppressed(app, () => restoreLidarLayers(app));
+  }
   if (lidarRestoreInFlightPromise) {
     await lidarRestoreInFlightPromise.catch(() => {});
     return restoreLidarLayers(app);
   }
 
-  const pending = useAppStore
-    .getState()
-    .layers.filter(
-      (layer) =>
-        isLidarControlLayer(layer) &&
-        !hasLidarPointCloud(layer.id) &&
-        !isLidarRestorePending(layer),
-    );
+  const pending = pendingLidarRestoreLayers();
   if (pending.length === 0) return;
 
   const run = (async () => {
@@ -334,6 +479,7 @@ export async function restoreLidarLayers(app: GeoLibreAppAPI): Promise<void> {
     // The deck.gl point-cloud overlay only renders under the Mercator
     // projection (the streaming loader's viewport math breaks under the default
     // globe), matching the USGS LiDAR plugin and the other deck.gl controls.
+    // engine-audit-allow: arcgis-null-map: only 2D maps need this projection guard; null is a no-op.
     ensureMercatorProjection(app.getMap?.() ?? app.getMapboxMap?.());
 
     for (const layer of pending) {
@@ -355,17 +501,31 @@ export async function restoreLidarLayers(app: GeoLibreAppAPI): Promise<void> {
         groupId: layer.groupId,
         beforeLayerId: current[index + 1]?.id ?? null,
       };
-      const queue = pendingLidarRestores.get(url);
+      // A saved `s3://` (or private-bucket) URL is signed again; the queue is
+      // keyed by the URL the control reports back, which is the signed one.
+      const control: LidarControl | null = lidarControl;
+      if (!control) return;
+      let readableUrl = url;
+      try {
+        readableUrl = await resolveReadableUrl(url);
+      } catch (error) {
+        console.warn("[lidar] could not sign point cloud URL", url, error);
+      }
+      // Signing awaited: the control may have been torn down or replaced (a
+      // renderer swap), and the layer removed, in the meantime.
+      if (lidarControl !== control) return;
+      if (!useAppStore.getState().layers.some((item) => item.id === layer.id)) continue;
+      const queue = pendingLidarRestores.get(readableUrl);
       if (queue) queue.push(entry);
-      else pendingLidarRestores.set(url, [entry]);
-      lidarControl.loadPointCloud(url).catch((error: unknown) => {
+      else pendingLidarRestores.set(readableUrl, [entry]);
+      control.loadPointCloud(readableUrl).catch((error: unknown) => {
         // Drop only this layer's entry so a sibling restore for the same URL is
         // not lost; clean up the map key once its queue empties.
-        const remaining = pendingLidarRestores.get(url);
+        const remaining = pendingLidarRestores.get(readableUrl);
         if (remaining) {
           const at = remaining.indexOf(entry);
           if (at !== -1) remaining.splice(at, 1);
-          if (remaining.length === 0) pendingLidarRestores.delete(url);
+          if (remaining.length === 0) pendingLidarRestores.delete(readableUrl);
         }
         console.warn("[lidar] failed to restore point cloud", url, error);
       });
@@ -380,6 +540,51 @@ export async function restoreLidarLayers(app: GeoLibreAppAPI): Promise<void> {
   }
 }
 
+type LidarDisplayState = Pick<
+  ReturnType<LidarControl["getState"]>,
+  "pointSize" | "opacity" | "colorScheme" | "colormap" | "colorRange" | "usePercentile" | "pickable"
+>;
+
+/**
+ * Put the LiDAR control's panel-wide display settings back to how the control
+ * started, and drop its point picking UI.
+ *
+ * Color By, the colormap, point size, filters and picking are settings of the
+ * one shared control, not of a layer, and a project does not save them. Left
+ * alone they carried over into the next opened project, so its restored cloud
+ * drew with the previous project's Classification coloring, and a Point Info
+ * card from the previous cloud stayed on screen (picking off hides it).
+ *
+ * @param control - The mounted LiDAR control.
+ * @param defaults - The control's display state captured when it was created.
+ */
+function resetLidarControlDisplay(control: LidarControl, defaults: LidarDisplayState): void {
+  control.setPointSize(defaults.pointSize);
+  // Panel-wide: newly streamed clouds inherit it, and a saved layer at
+  // opacity 1 never sets its own, so a leftover 0 would hide the next cloud.
+  control.setOpacity(defaults.opacity);
+  control.setColorScheme(defaults.colorScheme);
+  // After the color scheme: switching it can swap the colormap and range.
+  control.setColormap(defaults.colormap);
+  control.setColorRange({ ...defaults.colorRange });
+  control.setUsePercentile(defaults.usePercentile);
+  // The panel's Elevation Filter checkbox and slider are not synced from
+  // state, so untick the box the way a user would; its change handler clears
+  // the range and hides the slider. clearElevationRange covers a control
+  // whose panel has not been built.
+  const elevationFilter = control
+    .getPanelElement()
+    ?.querySelector<HTMLInputElement>("#lidar-elevation-filter-checkbox");
+  if (elevationFilter?.checked) {
+    elevationFilter.checked = false;
+    elevationFilter.dispatchEvent(new Event("change"));
+  }
+  control.clearElevationRange();
+  control.showAllClassifications();
+  // Turning picking off also hides a Point Info card left over from a hover.
+  control.setPickable(defaults.pickable);
+}
+
 function createLidarControl(
   LidarControlClass: LidarControlConstructor,
   LidarLayerAdapterClass: LidarLayerAdapterConstructor,
@@ -392,6 +597,17 @@ function createLidarControl(
     ...LIDAR_OPTIONS,
     theme: resolveDocumentTheme(),
   });
+  const initialState = control.getState();
+  const displayDefaults: LidarDisplayState = {
+    pointSize: initialState.pointSize,
+    opacity: initialState.opacity,
+    colorScheme: initialState.colorScheme,
+    colormap: initialState.colormap,
+    colorRange: { ...initialState.colorRange },
+    usePercentile: initialState.usePercentile,
+    pickable: initialState.pickable,
+  };
+  // eslint-disable-next-line local/no-renderer-kind-checks -- picks the engine's own adapter
   if (app.getMapRenderer?.() === "arcgis") {
     // The SDK owns terrain; do not install the plugin's MapLibre DEM source.
     control.setTerrain = (enabled: boolean) => {
@@ -399,6 +615,7 @@ function createLidarControl(
     };
     control.getTerrain = () => app.isTerrainEnabled?.() ?? false;
   }
+  retainLocalPointCloudBytes(control);
   lidarLayerAdapter = new LidarLayerAdapterClass(control);
   const onUnload = createLidarUnloadHandler();
   const onLoad = createLidarLoadHandler();
@@ -436,6 +653,16 @@ function createLidarControl(
   control.on("load", handleLoad);
   control.on("unload", onUnload);
   lidarStoreUnsubscribe ??= useAppStore.subscribe((state, previous) => {
+    // Opening (or starting) a project brings its own layers; the panel's
+    // display settings and picking UI belong to the project being left.
+    // loadProject/newProject bump the generation in the same update that
+    // replaces the layers. A collaboration session also bumps it on its own,
+    // after each peer snapshot, to re-run plugin restore; that is not a new
+    // project, so it must keep the user's panel settings.
+    // Applied after the loop below so departing clouds are removed before the
+    // reset recolors whatever is still loaded.
+    const projectOpened =
+      state.projectGeneration !== previous.projectGeneration && state.layers !== previous.layers;
     if (state.layers === previous.layers) return;
     if (state.layers.some(isLidarControlLayer)) acquireMercatorProjectionLock("lidar", app);
     else releaseMercatorProjectionLock("lidar", app);
@@ -460,6 +687,17 @@ function createLidarControl(
 
       if (currentLayer.opacity !== layer.opacity) {
         lidarLayerAdapter?.setOpacity(currentLayer.id, currentLayer.opacity);
+      }
+    }
+    if (projectOpened && lidarControl) {
+      resetLidarControlDisplay(lidarControl, displayDefaults);
+      // The panel-wide opacity reset clears every cloud's own opacity, and a
+      // cloud the new project keeps (same layer id, e.g. reopening the same
+      // file) is not re-streamed, so re-apply its saved opacity.
+      for (const layer of state.layers) {
+        if (isLidarControlLayer(layer) && hasLidarPointCloud(layer.id) && layer.opacity !== 1) {
+          lidarLayerAdapter?.setOpacity(layer.id, layer.opacity);
+        }
       }
     }
   });
@@ -587,9 +825,15 @@ function createLidarUnloadHandler(): LidarControlEventHandler {
 }
 
 function createLidarStoreLayer(pointCloud: PointCloudInfo): GeoLibreLayer {
+  // A presigned S3 URL maps back to the unsigned URL it was minted for, so a
+  // saved project never carries a signature.
+  const sourceUrl =
+    typeof pointCloud.source === "string"
+      ? unsignedSourceUrl(pointCloud.source)
+      : pointCloud.source;
   return {
     id: pointCloud.id,
-    name: pointCloud.name || layerNameFromUrl(pointCloud.source, pointCloud.id),
+    name: pointCloud.name || layerNameFromUrl(sourceUrl, pointCloud.id),
     type: "lidar",
     source: {
       bounds: [
@@ -600,7 +844,7 @@ function createLidarStoreLayer(pointCloud: PointCloudInfo): GeoLibreLayer {
       ],
       sourceId: pointCloud.id,
       type: "lidar",
-      url: pointCloud.source,
+      url: sourceUrl,
     },
     visible: true,
     opacity: 1,
@@ -617,7 +861,7 @@ function createLidarStoreLayer(pointCloud: PointCloudInfo): GeoLibreLayer {
       sourceKind: LIDAR_SOURCE_KIND,
       wkt: pointCloud.wkt,
     },
-    sourcePath: pointCloud.source,
+    sourcePath: sourceUrl,
   };
 }
 

@@ -13,6 +13,7 @@ import {
   selectedIndex,
 } from "./gui-state";
 import { constrainGuiPanelToViewport } from "./shared";
+import { GEOLIBRE_GUI_OUTPUT_STYLE } from "./gui-output-style";
 
 const legendControlPosition: GeoLibreMapControlPosition = "top-left";
 
@@ -183,11 +184,17 @@ async function openStandaloneLegendControl(app: GeoLibreAppAPI): Promise<boolean
 
 function createLegendControl(LegendGuiControlClass: LegendGuiControlConstructor): LegendGuiControl {
   const control = new LegendGuiControlClass(LEGEND_OPTIONS);
+  themeLegendControlOutputs(control);
   control.on("expand", () => {
     constrainGuiPanelToViewport(".geolibre-legend-control .legend-gui-panel");
     setLegendPanelVisible(true);
   });
   return control;
+}
+
+/** Apply theme defaults only to outputs managed by this GUI, including grid children. */
+export function themeLegendControlOutputs(control: LegendGuiControl): void {
+  control.setOutputStyle(GEOLIBRE_GUI_OUTPUT_STYLE);
 }
 
 export function teardownLegendControl(app: GeoLibreAppAPI): void {

@@ -10,7 +10,7 @@ import {
   removeNetcdfProfileSample,
   setNetcdfProfileSampleProfile,
 } from "../lib/netcdf-profile-store";
-import { fetchRemoteArrayBuffer } from "./usePlugins";
+import { fetchRemoteArrayBuffer } from "../lib/app-api";
 
 /**
  * Charts a clicked pixel's values across every band of a multiband COG
@@ -112,6 +112,5 @@ export function useCogSpectralIdentify(
     return engine.onMapClick(handleClick);
     // mapReadyGeneration re-runs this once the map exists, matching the other
     // identify hooks — the ref is empty on the first render.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mapControllerRef, mapReadyGeneration, activeCogId, cogUrl, cogName, t]);
 }

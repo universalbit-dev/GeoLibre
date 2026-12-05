@@ -17,7 +17,10 @@ import {
 } from "@geolibre/core";
 import type { FeatureCollection } from "geojson";
 import type { TFunction } from "i18next";
+import { icebergLayerMetadata, type IcebergLayerConfig } from "../../../lib/iceberg";
+import type { IcebergLoadResult } from "../../../lib/iceberg-loader";
 import { classifyFetchFailure } from "../../../lib/fetch-error";
+import { readLimitedBody } from "../../../lib/bounded-response";
 import { isTauri } from "../../../lib/is-tauri";
 import { GEOGRAPHIC_WMS_CRS } from "../../../lib/wms-geographic";
 import { charsetFromContentType, decodeXmlBytes } from "../../../lib/xml-decode";
@@ -25,7 +28,6 @@ import {
   DELIMITED_TEXT_DELIMITERS,
   EOX_S2CLOUDLESS_ATTRIBUTION,
   GEBCO_ATTRIBUTION,
-  GPX_PROXY_PATH,
   WFS_PROXY_PATH,
   WMS_PROXY_PATH,
 } from "./constants";
@@ -139,6 +141,37 @@ export function createBaseLayer(
 }
 
 /**
+ * The layer an Iceberg load becomes: a GeoJSON snapshot tagged with the table
+ * definition, so Add Data → Iceberg and the plugin `addIcebergLayer` produce the
+ * same layer and it reloads, saves and restores identically from either.
+ *
+ * @param name Layer name.
+ * @param config The table definition the result was read with.
+ * @param result What `loadIcebergTable` returned for `config`.
+ */
+export function createIcebergGeoJsonLayer(
+  name: string,
+  config: IcebergLayerConfig,
+  result: IcebergLoadResult,
+): GeoLibreLayer {
+  return {
+    ...createBaseLayer(
+      name,
+      "geojson",
+      { type: "geojson", service: "iceberg" },
+      {
+        ...icebergLayerMetadata(config),
+        featureCount: result.featureCount,
+        icebergTotalRows: result.totalRows,
+        icebergTruncated: result.truncated,
+      },
+      { geojson: result.geojson },
+    ),
+    geojson: result.geojson,
+  };
+}
+
+/**
  * Attribution required for known keyless tile hosts whose license mandates a
  * credit (EOX Sentinel-2 cloudless under CC BY 4.0; GEBCO bathymetry). Returns
  * the attribution string for a recognized host so the tile layer credits its
@@ -200,7 +233,7 @@ export function normalizeWmsVersion(version: unknown): string {
 
 /**
  * Normalizes the CRS a WMS layer requests its tiles in, mirroring
- * `_normalize_wms_crs` in `python/src/geolibre/project.py`: EPSG:3857 (the
+ * `_normalize_wms_crs` in `python/src/geolibre/project/services.py`: EPSG:3857 (the
  * default), a geographic CRS of {@link GEOGRAPHIC_WMS_CRS} or any other
  * `EPSG:<code>`. The desktop tile protocol redraws the non-Web Mercator ones
  * into Web Mercator; the web build sends them as they are.
@@ -362,15 +395,7 @@ function isViteDevServer(): boolean {
   );
 }
 
-/**
- * Routes a feed request through the dev-server CORS proxy when running under
- * Vite (so a `fetch()` for a remote GPX/GeoRSS file is not blocked by the
- * feed host's missing CORS headers). In production builds the URL is returned
- * unchanged. The proxy is generic; the `GPX_PROXY_PATH` name is historical.
- */
-export function proxyFeedRequestUrl(url: string): string {
-  return isViteDevServer() ? `${GPX_PROXY_PATH}?url=${encodeURIComponent(url)}` : url;
-}
+export { proxyFeedRequestUrl } from "../../../lib/feed-request";
 
 /**
  * Fetches an OGC service capabilities document as text, working around the
@@ -461,44 +486,7 @@ export async function fetchCapabilitiesText(
   };
 }
 
-/**
- * Reads a response body, refusing one that runs past `maxBytes`. Mirrors the
- * native `read_limited_body` helper, message included, so a capped fetch fails
- * the same way in both builds: the advertised length is rejected before a byte
- * is read, and the stream is counted as it arrives rather than buffered whole
- * and measured afterwards.
- */
-export async function readLimitedBody(
-  response: Response,
-  maxBytes: number,
-): Promise<Uint8Array<ArrayBuffer>> {
-  const tooLarge = () => new Error(`Response exceeds the ${maxBytes}-byte download limit`);
-  if (Number(response.headers.get("content-length")) > maxBytes) throw tooLarge();
-  const reader = response.body?.getReader();
-  // A bodyless response (an empty 204, a stubbed fetch) has nothing to stream;
-  // `arrayBuffer` resolves it without reading past the ceiling.
-  if (!reader) return new Uint8Array(await response.arrayBuffer());
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > maxBytes) throw tooLarge();
-      chunks.push(value);
-    }
-  } finally {
-    await reader.cancel();
-  }
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return bytes;
-}
+export { readLimitedBody };
 
 /**
  * A promise that never resolves and rejects when the signal aborts (with its
@@ -597,12 +585,17 @@ function buildCapabilitiesUrl(
  * top, or the duplicated (and conflicting) `REQUEST` makes the server answer the
  * wrong operation (e.g. returning capabilities XML instead of features).
  *
+ * For WMS this also drops `outputFormat`, which a GetCapabilities URL may carry
+ * (`…&outputFormat=application/xml`) but GeoServer applies to GetMap too, where
+ * it answers every tile with an XML exception. {@link createWmsGetCapabilitiesUrl}
+ * keeps it: some portals publish their capabilities URLs with it.
+ *
  * @param endpoint - The service endpoint as entered by the user.
  * @param service - Which operation-parameter set to strip.
  * @returns The endpoint with its OGC operation parameters removed.
  */
 export function stripOgcOperationParams(endpoint: string, service: "WMS" | "WFS"): string {
-  const operationParams = service === "WMS" ? WMS_OPERATION_PARAMS : WFS_OPERATION_PARAMS;
+  const operationParams = service === "WMS" ? WMS_GETMAP_OPERATION_PARAMS : WFS_OPERATION_PARAMS;
   return rewriteEndpointQuery(endpoint, operationParams, []);
 }
 
@@ -617,6 +610,12 @@ export interface WmsLayerOption {
    * its own plus those inherited from its parent layers, upper-cased.
    */
   crs?: string[];
+  /**
+   * False when the capabilities mark the layer `queryable="0"`, on the layer
+   * or, by WMS inheritance, on its nearest ancestor that sets the attribute.
+   * Undefined when none does.
+   */
+  queryable?: boolean;
 }
 
 /**
@@ -646,6 +645,17 @@ const WMS_OPERATION_PARAMS: ReadonlySet<string> = new Set([
 export function createWmsGetCapabilitiesUrl(endpoint: string): string {
   return buildCapabilitiesUrl(endpoint, "WMS", WMS_OPERATION_PARAMS);
 }
+
+/**
+ * The WMS parameters stripped from an endpoint before a GetMap request is built
+ * on it: everything {@link WMS_OPERATION_PARAMS} drops from a GetCapabilities
+ * request, plus `outputformat` (compared lower-cased), which only makes sense on
+ * the capabilities request.
+ */
+const WMS_GETMAP_OPERATION_PARAMS: ReadonlySet<string> = new Set([
+  ...WMS_OPERATION_PARAMS,
+  "outputformat",
+]);
 
 /** The parts of a WMS GetCapabilities document the Add Data dialog uses. */
 export interface WmsCapabilities {
@@ -697,13 +707,44 @@ export function parseWmsCapabilities(xmlText: string): WmsCapabilities {
     const name = directChildText(layer, "Name");
     if (!name || seen.has(name)) continue;
     seen.add(name);
+    const queryable = layerQueryable(layer);
     layers.push({
       name,
       title: directChildText(layer, "Title") || name,
       crs: layerCrsCodes(layer),
+      ...(queryable === undefined ? {} : { queryable }),
     });
   }
   return { layers, version: root.getAttribute("version") };
+}
+
+/**
+ * A `<Layer>`'s `queryable` attribute, or its nearest ancestor's: WMS child
+ * layers inherit it unless they set their own.
+ */
+function layerQueryable(layer: Element): boolean | undefined {
+  for (let node: Element | null = layer; node?.localName === "Layer"; node = node.parentElement) {
+    const value = node.getAttribute("queryable")?.trim();
+    if (value === "1" || value === "true") return true;
+    if (value === "0" || value === "false") return false;
+  }
+  return undefined;
+}
+
+/**
+ * False when every layer of a comma-separated LAYERS value is among `options`
+ * and marked not queryable: GetFeatureInfo on them cannot succeed. Undefined
+ * otherwise, including layers typed by hand, which identify keeps querying.
+ */
+export function wmsLayersQueryable(options: WmsLayerOption[], layers: string): false | undefined {
+  const names = layers
+    .split(",")
+    .map((name) => name.trim())
+    .filter(Boolean);
+  const notQueryable =
+    names.length > 0 &&
+    names.every((name) => options.find((option) => option.name === name)?.queryable === false);
+  return notQueryable ? false : undefined;
 }
 
 /**

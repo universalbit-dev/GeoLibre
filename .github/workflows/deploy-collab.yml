@@ -19,7 +19,11 @@ jobs:
   deploy:
     name: Deploy collaboration relay to Cloudflare Workers
     runs-on: ubuntu-latest
+<<<<<<< HEAD
     environment: production
+=======
+    timeout-minutes: 10
+>>>>>>> upstream/main
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7

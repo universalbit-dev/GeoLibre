@@ -70,9 +70,9 @@ widths then vary, so the legend must show the breaks.
 
 ## Layer types
 
-`geojson`, `xyz`, `raster`, `wms`, `vector-tiles`, `mbtiles`, `arcgis`,
+`geojson`, `xyz`, `raster`, `wms`, `wmts`, `vector-tiles`, `mbtiles`, `arcgis`,
 `pmtiles`, `cog`, `flatgeobuf`, `zarr`, `lidar`, `gaussian-splat`, `geoparquet`,
-`duckdb-query`, `3d-tiles`.
+`duckdb-query`, `3d-tiles`, `deckgl-viz`, `video`, `image`, `streaming`.
 
 ## Data formats
 
@@ -84,7 +84,7 @@ widths then vary, so the legend must show the breaks.
 | Shapefile (`.zip`) | Converted in-browser (`shpjs`, DuckDB fallback) |
 | GeoPackage, KML/KMZ, GPX, CSV, delimited text | Converted on import |
 | COG / GeoTIFF | `cog` layer, rendered on the GPU or through a tiler |
-| PMTiles, MBTiles | Tiled sources (MBTiles is desktop-only, via a local protocol) |
+| PMTiles, MBTiles | Tiled sources; native files use local protocols, and browser MBTiles use an in-memory reader |
 | WMS, WMTS, WFS | OGC service layers |
 | ArcGIS FeatureServer / MapServer / ImageServer / VectorTileServer | Native support |
 | Zarr, LiDAR (COPC/LAZ), 3D Tiles, Gaussian splats | Through the bundled plugins |
@@ -103,8 +103,10 @@ client-side.
 | `data` | `?data=https://.../places.geojson` | Load public GeoJSON/GeoParquet/PMTiles/COG directly |
 | `style` | `?style=https://.../sample.style.json` | Apply a style to the `data` layer |
 | `layout` | `?layout=viewer` | `viewer` (read-only chrome) or `compact` (icon-only) |
+| `draw` | `?layout=viewer&draw` | With `layout=viewer`, let the geometry editor run (open it with `&plugin=geo-editor`) |
 | `maponly` | `?maponly` | Map only — no toolbar, panels, or status bar |
 | `toolbar` / `panels` | `?toolbar=none&panels=collapsed` | Trim individual chrome |
+| `layerPanel` / `stylePanel` / `statusBar` | `?layerPanel=hidden&statusBar=hidden` | Show (`visible`) or hide (`hidden`) one panel or the status bar |
 | `theme` | `?theme=dark` | Force a color theme |
 | `locale` / `lang` | `?lang=zh` | Set the UI language |
 
@@ -125,6 +127,6 @@ typed iframe client published to npm. See
   raster tools. Not needed to author a project.
 - **AI Assistant** — the app's own in-panel chat, which acts through the app's
   store so its edits are undoable. A different thing from this skill.
-- **Processing** — ~800 Whitebox WASM tools plus a client-side Turf.js registry,
+- **Processing** — 1,000+ Whitebox WASM tools plus a client-side Turf.js registry,
   reachable from Python via `Map.run_algorithm` / `Map.run_whitebox_tool` in a
   notebook.

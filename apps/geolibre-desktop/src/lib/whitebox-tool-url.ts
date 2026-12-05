@@ -27,7 +27,11 @@ const RESERVED_PARAMS: ReadonlySet<string> = new Set([
   "toolbar",
   "panels",
   "hidePanels",
+  "layerPanel",
+  "stylePanel",
+  "statusBar",
   "maponly",
+  "draw",
   "theme",
   "welcome",
   // i18n + collaboration.
