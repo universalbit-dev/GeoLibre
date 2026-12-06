@@ -1,6 +1,8 @@
 name = "geolibre-collab"
 main = "src/index.ts"
 compatibility_date = "2025-03-01"
+workers_dev = true
+preview_urls = true
 
 # Each live session is one Durable Object instance (addressed by its session
 # code via idFromName), so all participants' sockets land on the same actor and
