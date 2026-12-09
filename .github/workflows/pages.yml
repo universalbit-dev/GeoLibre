@@ -2,13 +2,13 @@ name: Deploy Website
 
 on:
   push:
-    branches: [main]
+    branches: [unbt]
   pull_request:
-    branches: [main]
+    branches: [unbt]
   workflow_dispatch:
   # Rebuild once the Android release build has attached its APKs, so the
   # F-Droid repository under /fdroid/repo picks up the new version right away
-  # instead of on the next push to main (the build job skips other runs).
+  # instead of on the next push to unbt (the build job skips other runs).
   workflow_run:
     workflows: [Android]
     types: [completed]
@@ -183,9 +183,9 @@ jobs:
         # of skipping: a skip publishes the site without /fdroid/repo, and a
         # half-read release list could fall back to an older release.
         id: fdroid_apks
-        # Only main publishes the repository, so a manual run on another
+        # Only unbt publishes the repository, so a manual run on another
         # branch never hands the index key to a modified copy of these steps.
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/unbt'
         env:
           GH_TOKEN: ${{ github.token }}
           HAS_SIGNING_KEY: ${{ secrets.FDROID_REPO_KEYSTORE != '' && secrets.FDROID_REPO_KEYSTORE_PASSWORD != '' }}
@@ -251,9 +251,9 @@ jobs:
 
   deploy:
     name: Deploy to GitHub Pages
-    # Only main deploys: a manual run on another branch skips the F-Droid
+    # Only unbt deploys: a manual run on another branch skips the F-Droid
     # steps, and deploying its site would take /fdroid/repo offline.
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/unbt'
     needs: build
     # Deploys run one at a time and in order; never cancel one in flight.
     concurrency:
