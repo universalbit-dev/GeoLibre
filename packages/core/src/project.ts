@@ -102,6 +102,18 @@ import {
 /** Placeholder name a project carries before the user names it. */
 export const DEFAULT_PROJECT_NAME = "Untitled Project";
 
+const DEFAULT_EU_MAP_CENTER: [number, number] = (() => {
+  const raw = import.meta.env.VITE_DEFAULT_CENTER;
+  if (!raw) return [18.02453, 50.40854];
+  const [lng, lat] = raw.split(",").map(Number);
+  return Number.isFinite(lng) && Number.isFinite(lat) ? [lng, lat] : [18.02453, 50.40854];
+})();
+
+const DEFAULT_EU_MAP_ZOOM: number = (() => {
+  const parsed = Number(import.meta.env.VITE_DEFAULT_ZOOM);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1.6;
+})();
+
 export interface CreateProjectOptions {
   basemapStyleUrl?: string;
   mapView?: MapViewState;
@@ -115,8 +127,8 @@ export function normalizeBlankBackgroundColor(value: unknown): string | null {
 
 export function createDefaultMapView(): MapViewState {
   return {
-    center: [-100, 40],
-    zoom: 2,
+    center: DEFAULT_EU_MAP_CENTER,
+    zoom: DEFAULT_EU_MAP_ZOOM,
     bearing: 0,
     pitch: 0,
   };
@@ -155,9 +167,9 @@ export function createEmptyProject(
 }
 
 /**
- * GeoJSON `type` values that mark a subtree as feature data rather than project
- * structure. Everything under one of these is written compactly by
- * {@link serializeProject}.
+- GeoJSON `type` values that mark a subtree as feature data rather than project
+- structure. Everything under one of these is written compactly by
+- {@link serializeProject}.
  */
 const GEOJSON_TYPES = new Set([
   "FeatureCollection",
@@ -175,14 +187,14 @@ const GEOJSON_TYPES = new Set([
 const PROJECT_INDENT = "  ";
 
 /**
- * Whether a value is a GeoJSON feature, geometry, or collection.
+- Whether a value is a GeoJSON feature, geometry, or collection.
  *
- * Decided from the `type` string alone, so this is an implicit contract on the
- * project schema: no field may store a non-GeoJSON object under a `type` of one
- * of the nine {@link GEOJSON_TYPES} names, or it would silently be written
- * compact as if it were feature data. Nothing in `types.ts` does today; a new
- * field that wants one of those names (a drawing-tool or geometry-filter config,
- * say) needs a different discriminator.
+- Decided from the `type` string alone, so this is an implicit contract on the
+- project schema: no field may store a non-GeoJSON object under a `type` of one
+- of the nine {@link GEOJSON_TYPES} names, or it would silently be written
+- compact as if it were feature data. Nothing in `types.ts` does today; a new
+- field that wants one of those names (a drawing-tool or geometry-filter config,
+- say) needs a different discriminator.
  */
 function isGeoJsonValue(value: object): boolean {
   const type = (value as { type?: unknown }).type;
@@ -190,28 +202,28 @@ function isGeoJsonValue(value: object): boolean {
 }
 
 /**
- * Serialize a value exactly as `JSON.stringify(value, null, 2)` would, except
- * that GeoJSON features, geometries and collections are written compactly on a
- * single line.
+- Serialize a value exactly as `JSON.stringify(value, null, 2)` would, except
+- that GeoJSON features, geometries and collections are written compactly on a
+- single line.
  *
- * Coordinate arrays are never hand-edited, but indenting them costs roughly
- * three bytes of whitespace for every one byte of data: a project embedding
- * 13,000 features weighed 179 MB pretty-printed and 54 MB compact
- * (GeoLibre#1829), which is the difference between reopening and running the
- * tab out of memory. The surrounding project structure stays indented so the
- * file is still readable and diffs still make sense.
+- Coordinate arrays are never hand-edited, but indenting them costs roughly
+- three bytes of whitespace for every one byte of data: a project embedding
+- 13,000 features weighed 179 MB pretty-printed and 54 MB compact
+- (GeoLibre#1829), which is the difference between reopening and running the
+- tab out of memory. The surrounding project structure stays indented so the
+- file is still readable and diffs still make sense.
  *
- * @param value Value to serialize.
- * @param depth Current nesting depth, driving the indent width.
- * @param key Property name (or stringified array index) this value sits under,
- *   `""` at the root — the argument `JSON.stringify` passes to `toJSON`.
- * @param ancestors Containers currently open on the recursion stack, used to
- *   detect cycles.
- * @param presets Objects whose serialized text is already known at the depth
- *   they sit at, written verbatim instead of being walked again. Used by
- *   {@link serializeProjectWithLayerCache} to splice in cached layers.
- * @returns The serialized text, or undefined for values `JSON.stringify` also
- *   drops (undefined, functions, symbols).
+- @param value Value to serialize.
+- @param depth Current nesting depth, driving the indent width.
+- @param key Property name (or stringified array index) this value sits under,
+-   `""` at the root — the argument `JSON.stringify` passes to `toJSON`.
+- @param ancestors Containers currently open on the recursion stack, used to
+-   detect cycles.
+- @param presets Objects whose serialized text is already known at the depth
+-   they sit at, written verbatim instead of being walked again. Used by
+-   {@link serializeProjectWithLayerCache} to splice in cached layers.
+- @returns The serialized text, or undefined for values `JSON.stringify` also
+-   drops (undefined, functions, symbols).
  */
 function serializeProjectValue(
   value: unknown,
@@ -279,12 +291,12 @@ function serializeProjectValue(
 }
 
 /**
- * Serialize a project to `.geolibre.json` text: indented project structure with
- * compact (unindented) embedded GeoJSON. See {@link serializeProjectValue} for
- * why the two halves are formatted differently.
+- Serialize a project to `.geolibre.json` text: indented project structure with
+- compact (unindented) embedded GeoJSON. See {@link serializeProjectValue} for
+- why the two halves are formatted differently.
  *
- * @param project Project to serialize.
- * @returns The file contents to write.
+- @param project Project to serialize.
+- @returns The file contents to write.
  */
 export function serializeProject(project: GeoLibreProject): string {
   return (
@@ -298,9 +310,9 @@ export function serializeProject(project: GeoLibreProject): string {
 }
 
 /**
- * Per-layer serialized text kept across {@link serializeProjectWithLayerCache}
- * calls, keyed by the layer record each entry was built from. A `WeakMap`, so a
- * layer the store has replaced or removed drops its text with it.
+- Per-layer serialized text kept across {@link serializeProjectWithLayerCache}
+- calls, keyed by the layer record each entry was built from. A `WeakMap`, so a
+- layer the store has replaced or removed drops its text with it.
  */
 export type ProjectLayerSerializationCache = WeakMap<object, { index: number; text: string }>;
 
@@ -310,28 +322,28 @@ export function createProjectLayerSerializationCache(): ProjectLayerSerializatio
 }
 
 /**
- * Serialize a project exactly as {@link serializeProject} does, reusing the
- * text of every layer whose source record is unchanged since an earlier call.
+- Serialize a project exactly as {@link serializeProject} does, reusing the
+- text of every layer whose source record is unchanged since an earlier call.
  *
- * Feature data lives inside layer records, so re-stringifying every layer on
- * each autosave costs megabytes of main-thread work for a project with large
- * GeoJSON layers — even when only the camera moved (GeoLibre#2633). The store
- * replaces a layer object whenever it changes, so object identity is a sound
- * cache key: a camera move reuses every layer, and an edit to one layer
- * re-serializes only that one.
+- Feature data lives inside layer records, so re-stringifying every layer on
+- each autosave costs megabytes of main-thread work for a project with large
+- GeoJSON layers — even when only the camera moved (GeoLibre#2633). The store
+- replaces a layer object whenever it changes, so object identity is a sound
+- cache key: a camera move reuses every layer, and an edit to one layer
+- re-serializes only that one.
  *
- * `layerSources[i]` must be the record `project.layers[i]` was derived from
- * (e.g. the store's `layers`, before `projectFromStore` prepared them), and that
- * derivation must depend on the record alone — as `buildProjectSnapshot`'s does
- * — or a cached entry could outlive a change it should have reflected. When the
- * two arrays differ in length the cache is bypassed rather than trusted.
+- `layerSources[i]` must be the record `project.layers[i]` was derived from
+- (e.g. the store's `layers`, before `projectFromStore` prepared them), and that
+- derivation must depend on the record alone — as `buildProjectSnapshot`'s does
+- — or a cached entry could outlive a change it should have reflected. When the
+- two arrays differ in length the cache is bypassed rather than trusted.
  *
- * @param project Project to serialize, as built from `layerSources`.
- * @param layerSources Immutable source record for each entry of
- *   `project.layers`, in the same order, used as the cache key.
- * @param cache Cache shared between calls; see
- *   {@link createProjectLayerSerializationCache}.
- * @returns The same text {@link serializeProject} returns for `project`.
+- @param project Project to serialize, as built from `layerSources`.
+- @param layerSources Immutable source record for each entry of
+-   `project.layers`, in the same order, used as the cache key.
+- @param cache Cache shared between calls; see
+-   {@link createProjectLayerSerializationCache}.
+- @returns The same text {@link serializeProject} returns for `project`.
  */
 export function serializeProjectWithLayerCache(
   project: GeoLibreProject,
@@ -354,24 +366,24 @@ function yieldToMainThread(): Promise<void> {
 }
 
 /**
- * {@link serializeProjectWithLayerCache} that hands the main thread back
- * between layers, so autosave on a project with several large layers is many
- * short tasks instead of one 300-400 ms freeze (GeoLibre#2869).
+- {@link serializeProjectWithLayerCache} that hands the main thread back
+- between layers, so autosave on a project with several large layers is many
+- short tasks instead of one 300-400 ms freeze (GeoLibre#2869).
  *
- * The cache makes a camera move free, so the cost lands on the first autosave
- * and on edits to a big layer: each layer that misses the cache is serialized
- * in its own slice, and the thread is released once a slice has run longer than
- * a few milliseconds. A single huge layer is still one slice. The result is
- * identical to the synchronous call. `project` and `layerSources` must not be
- * mutated while this runs; the store replaces records rather than editing them,
- * so a snapshot taken from it stays valid.
+- The cache makes a camera move free, so the cost lands on the first autosave
+- and on edits to a big layer: each layer that misses the cache is serialized
+- in its own slice, and the thread is released once a slice has run longer than
+- a few milliseconds. A single huge layer is still one slice. The result is
+- identical to the synchronous call. `project` and `layerSources` must not be
+- mutated while this runs; the store replaces records rather than editing them,
+- so a snapshot taken from it stays valid.
  *
- * @param project Project to serialize, as built from `layerSources`.
- * @param layerSources Immutable source record for each entry of
- *   `project.layers`, in the same order, used as the cache key.
- * @param cache Cache shared between calls.
- * @param yieldFn Hands the thread back; replaced in tests.
- * @returns The same text {@link serializeProject} returns for `project`.
+- @param project Project to serialize, as built from `layerSources`.
+- @param layerSources Immutable source record for each entry of
+-   `project.layers`, in the same order, used as the cache key.
+- @param cache Cache shared between calls.
+- @param yieldFn Hands the thread back; replaced in tests.
+- @returns The same text {@link serializeProject} returns for `project`.
  */
 export async function serializeProjectWithLayerCacheAsync(
   project: GeoLibreProject,
@@ -1366,12 +1378,12 @@ export function parseProject(json: string): GeoLibreProject {
 }
 
 /**
- * Coerce an untrusted (possibly hand-edited) `layerGroups` array into valid
- * {@link LayerGroup} records, dropping entries without a usable id and
- * de-duplicating by id. Always returns an array (empty when absent).
+- Coerce an untrusted (possibly hand-edited) `layerGroups` array into valid
+- {@link LayerGroup} records, dropping entries without a usable id and
+- de-duplicating by id. Always returns an array (empty when absent).
  *
- * @param value Raw `layerGroups` value from the project JSON.
- * @returns Normalized, de-duplicated group definitions.
+- @param value Raw `layerGroups` value from the project JSON.
+- @returns Normalized, de-duplicated group definitions.
  */
 function normalizeLayerGroups(value: unknown): LayerGroup[] {
   if (!Array.isArray(value)) return [];
@@ -1416,9 +1428,9 @@ function normalizeLayerGroups(value: unknown): LayerGroup[] {
 }
 
 /**
- * Coerce an untrusted (possibly hand-edited) legend config into a valid
- * {@link LegendConfig}, dropping malformed entries. Returns undefined when no
- * usable config is present so the default is applied downstream.
+- Coerce an untrusted (possibly hand-edited) legend config into a valid
+- {@link LegendConfig}, dropping malformed entries. Returns undefined when no
+- usable config is present so the default is applied downstream.
  */
 export function normalizeLegendConfig(legend: unknown): LegendConfig | undefined {
   if (!legend || typeof legend !== "object") return undefined;
@@ -1527,13 +1539,13 @@ export function normalizeLegendConfig(legend: unknown): LegendConfig | undefined
 }
 
 /**
- * Validate and coerce a story map loaded from an untrusted project file.
+- Validate and coerce a story map loaded from an untrusted project file.
  *
- * Returns null when the value carries no chapters so empty story maps stay out
- * of the saved project, mirroring how plugins are only persisted when present.
+- Returns null when the value carries no chapters so empty story maps stay out
+- of the saved project, mirroring how plugins are only persisted when present.
  *
- * @param storymap Raw value read from the project JSON.
- * @returns A normalized story map, or null when there is nothing to keep.
+- @param storymap Raw value read from the project JSON.
+- @returns A normalized story map, or null when there is nothing to keep.
  */
 export function normalizeStoryMap(storymap: unknown): StoryMap | null {
   if (!storymap || typeof storymap !== "object") return null;
@@ -1687,15 +1699,15 @@ function normalizeString(value: unknown): string {
 }
 
 /**
- * Coerce an untrusted (possibly hand-edited) `models` array into valid
- * {@link ProcessingModel} records. Drops models and steps without a usable id or
- * tool id, de-duplicates models by id, and keeps step `parameters` as a plain
- * object (the runner validates parameter values per tool at run time). Returns
- * `null` when there is nothing worth persisting, so a model-less project stays
- * free of the key.
+- Coerce an untrusted (possibly hand-edited) `models` array into valid
+- {@link ProcessingModel} records. Drops models and steps without a usable id or
+- tool id, de-duplicates models by id, and keeps step `parameters` as a plain
+- object (the runner validates parameter values per tool at run time). Returns
+- `null` when there is nothing worth persisting, so a model-less project stays
+- free of the key.
  *
- * @param value Raw `models` value from the project JSON.
- * @returns Normalized models, or `null` when none survive.
+- @param value Raw `models` value from the project JSON.
+- @returns Normalized models, or `null` when none survive.
  */
 export function normalizeModels(value: unknown): ProcessingModel[] | null {
   if (!Array.isArray(value)) return null;
@@ -1760,18 +1772,18 @@ function normalizeCoordinate(value: unknown): number {
 }
 
 /**
- * Coerce an untrusted `graph` value into a {@link ProcessingModelGraph}. Drops
- * nodes without a usable id or an unknown kind, de-duplicates node ids, and
- * drops edges that do not connect two surviving nodes or that name an empty
- * port. Self-edges are dropped too, since a node cannot feed itself.
+- Coerce an untrusted `graph` value into a {@link ProcessingModelGraph}. Drops
+- nodes without a usable id or an unknown kind, de-duplicates node ids, and
+- drops edges that do not connect two surviving nodes or that name an empty
+- port. Self-edges are dropped too, since a node cannot feed itself.
  *
- * Structural validity beyond this (cycles, type mismatches, missing required
- * inputs) is the runner's job — those depend on the tool registries, which the
- * project layer deliberately does not import.
+- Structural validity beyond this (cycles, type mismatches, missing required
+- inputs) is the runner's job — those depend on the tool registries, which the
+- project layer deliberately does not import.
  *
- * @param value Raw `graph` value from the project JSON.
- * @param depth How many loop bodies deep this graph sits (internal).
- * @returns The normalized graph, or `null` when it has no usable nodes.
+- @param value Raw `graph` value from the project JSON.
+- @param depth How many loop bodies deep this graph sits (internal).
+- @returns The normalized graph, or `null` when it has no usable nodes.
  */
 export function normalizeModelGraph(value: unknown, depth = 0): ProcessingModelGraph | null {
   if (!value || typeof value !== "object") return null;
@@ -1840,8 +1852,8 @@ const PROCESSING_RUN_KINDS = new Set<ProcessingRunKind>([
 ]);
 
 /**
- * Old H3 vector-tool IDs from projects saved before the DGGS rename.
- * Mapped onto current tool ids during project load.
+- Old H3 vector-tool IDs from projects saved before the DGGS rename.
+- Mapped onto current tool ids during project load.
  */
 const LEGACY_H3_PROCESSING_TOOL_IDS: Readonly<Record<string, string>> = {
   "h3-grid": "dggs-grid",
@@ -1849,24 +1861,24 @@ const LEGACY_H3_PROCESSING_TOOL_IDS: Readonly<Record<string, string>> = {
 };
 
 /**
- * Coerce an untrusted (possibly hand-edited) `processingHistory` array into
- * valid {@link ProcessingRun} records. Drops entries without a usable id, tool
- * id, or known kind, de-duplicates by id, keeps `parameters` as a plain object,
- * and caps the list at {@link MAX_PROCESSING_HISTORY} (keeping the newest,
- * i.e. last, entries). Returns `null` when nothing survives, so a history-less
- * project stays free of the key.
+- Coerce an untrusted (possibly hand-edited) `processingHistory` array into
+- valid {@link ProcessingRun} records. Drops entries without a usable id, tool
+- id, or known kind, de-duplicates by id, keeps `parameters` as a plain object,
+- and caps the list at {@link MAX_PROCESSING_HISTORY} (keeping the newest,
+- i.e. last, entries). Returns `null` when nothing survives, so a history-less
+- project stays free of the key.
  *
- * @param value Raw `processingHistory` value from the project JSON.
- * @returns Normalized runs, or `null` when none survive.
+- @param value Raw `processingHistory` value from the project JSON.
+- @returns Normalized runs, or `null` when none survive.
  */
 /**
- * Accept the Object-Based Analysis workbench blob (`obia`) only as a plain,
- * JSON-serializable object carrying a numeric `version`. Its fields are owned
- * and validated by the desktop app, which treats anything it does not
- * recognise as absent; core only guarantees the shape survives a round trip.
+- Accept the Object-Based Analysis workbench blob (`obia`) only as a plain,
+- JSON-serializable object carrying a numeric `version`. Its fields are owned
+- and validated by the desktop app, which treats anything it does not
+- recognise as absent; core only guarantees the shape survives a round trip.
  *
- * @param value Raw `obia` value from the project JSON.
- * @returns A detached copy, or `null` when absent or malformed.
+- @param value Raw `obia` value from the project JSON.
+- @returns A detached copy, or `null` when absent or malformed.
  */
 export function normalizeObiaWorkbench(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -1950,8 +1962,8 @@ export function normalizeProcessingHistory(value: unknown): ProcessingRun[] | nu
 }
 
 /**
- * Coerce an untrusted (possibly hand-edited) camera object into a valid
- * {@link MapViewState}, falling back to the default view for missing parts.
+- Coerce an untrusted (possibly hand-edited) camera object into a valid
+- {@link MapViewState}, falling back to the default view for missing parts.
  */
 export function normalizeMapViewState(value: unknown): MapViewState {
   const fallback = createDefaultMapView();
@@ -1987,9 +1999,9 @@ export function normalizeMapViewState(value: unknown): MapViewState {
 }
 
 /**
- * Coerce an untrusted `mapLayout` into a valid {@link MapGridLayout}. Returns
- * null when absent or effectively single-pane so default projects stay
- * byte-identical (the field is only written when the grid is larger than 1x1).
+- Coerce an untrusted `mapLayout` into a valid {@link MapGridLayout}. Returns
+- null when absent or effectively single-pane so default projects stay
+- byte-identical (the field is only written when the grid is larger than 1x1).
  */
 export function normalizeMapLayout(value: unknown): MapGridLayout | null {
   if (!value || typeof value !== "object") return null;
@@ -2005,23 +2017,23 @@ export function normalizeMapLayout(value: unknown): MapGridLayout | null {
 }
 
 /**
- * Coerce an untrusted `primaryRenderer` into a known engine id (issue #2217).
+- Coerce an untrusted `primaryRenderer` into a known engine id (issue #2217).
  *
- * Returns null for the default 2D map — absent, unknown, or an explicit
- * `"maplibre"` — because the field is only written when it is not the default,
- * so a MapLibre project serializes byte-identically to before this existed.
- * The return type is narrowed to `"cesium" | "mapbox" | "arcgis" | null` rather
- * than the full {@link MapRendererKind} for that reason: `"maplibre"` is never a
- * result.
+- Returns null for the default 2D map — absent, unknown, or an explicit
+- `"maplibre"` — because the field is only written when it is not the default,
+- so a MapLibre project serializes byte-identically to before this existed.
+- The return type is narrowed to `"cesium" | "mapbox" | "arcgis" | null` rather
+- than the full {@link MapRendererKind} for that reason: `"maplibre"` is never a
+- result.
  */
 export function normalizePrimaryRenderer(value: unknown): "cesium" | "mapbox" | "arcgis" | null {
   return value === "cesium" || value === "mapbox" || value === "arcgis" ? value : null;
 }
 
 /**
- * Coerce an untrusted `secondaryMapViews` array into valid
- * {@link SecondaryMapView} records, dropping entries without a usable id and
- * de-duplicating by id. Returns null when none are valid.
+- Coerce an untrusted `secondaryMapViews` array into valid
+- {@link SecondaryMapView} records, dropping entries without a usable id and
+- de-duplicating by id. Returns null when none are valid.
  */
 export function normalizeSecondaryMapViews(value: unknown): SecondaryMapView[] | null {
   if (!Array.isArray(value)) return null;
@@ -2067,10 +2079,10 @@ function normalizeLayerVisibility(value: unknown): Record<string, boolean> {
 }
 
 /**
- * Reconcile a parsed grid layout with its secondary panes so the store invariant
- * holds: `secondaryMapViews.length === rows * cols - 1`. Surplus panes are
- * dropped; missing panes are filled by cloning the primary map. A null/absent
- * layout (or a 1x1 grid) collapses to the single-map default.
+- Reconcile a parsed grid layout with its secondary panes so the store invariant
+- holds: `secondaryMapViews.length === rows * cols - 1`. Surplus panes are
+- dropped; missing panes are filled by cloning the primary map. A null/absent
+- layout (or a 1x1 grid) collapses to the single-map default.
  */
 export function resolveMapGrid(
   layout: MapGridLayout | null,
@@ -2109,11 +2121,11 @@ export function resolveMapGrid(
 const HEX_COLOR = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 
 /** Upper bound for a persisted histogram bin count, mirroring the chart
- * renderer's clamp (`MAX_HISTOGRAM_BINS` in the desktop app's chart helpers). */
+- renderer's clamp (`MAX_HISTOGRAM_BINS` in the desktop app's chart helpers). */
 const MAX_PERSISTED_BINS = 50;
 
 /** Upper bound for a persisted list-widget row limit, mirroring the widget
- * editor's row-count input (`max={500}` in `WidgetEditorDialog`). */
+- editor's row-count input (`max={500}` in `WidgetEditorDialog`). */
 const MAX_PERSISTED_LIST_ROWS = 500;
 
 // Spelled as a Record so adding a member to DashboardWidgetType fails to
@@ -2155,12 +2167,12 @@ function isSafeRecordKey(key: string): boolean {
 }
 
 /**
- * Coerce an untrusted `bookmarkGroups` array into valid folders: drops entries
- * without a string id and de-duplicates by id. A missing name becomes
- * "Folder"; `collapsed` defaults to false.
+- Coerce an untrusted `bookmarkGroups` array into valid folders: drops entries
+- without a string id and de-duplicates by id. A missing name becomes
+- "Folder"; `collapsed` defaults to false.
  *
- * @param value Raw `bookmarkGroups` value from the project JSON.
- * @returns The folders (possibly empty).
+- @param value Raw `bookmarkGroups` value from the project JSON.
+- @returns The folders (possibly empty).
  */
 export function normalizeBookmarkGroups(value: unknown): ProjectBookmarkGroup[] {
   if (!Array.isArray(value)) return [];
@@ -2182,14 +2194,14 @@ export function normalizeBookmarkGroups(value: unknown): ProjectBookmarkGroup[] 
 }
 
 /**
- * Coerce an untrusted `bookmarks` array into valid saved views: drops entries
- * without a string id or a finite, in-range camera, de-duplicates by id, wraps
- * the bearing into 0-360, and drops a `groupId` that names no folder in
- * `groups`. Keeps at most {@link MAX_PROJECT_BOOKMARKS}.
+- Coerce an untrusted `bookmarks` array into valid saved views: drops entries
+- without a string id or a finite, in-range camera, de-duplicates by id, wraps
+- the bearing into 0-360, and drops a `groupId` that names no folder in
+- `groups`. Keeps at most {@link MAX_PROJECT_BOOKMARKS}.
  *
- * @param value Raw `bookmarks` value from the project JSON.
- * @param groups The project's (normalized) folders.
- * @returns The bookmarks (possibly empty).
+- @param value Raw `bookmarks` value from the project JSON.
+- @param groups The project's (normalized) folders.
+- @returns The bookmarks (possibly empty).
  */
 export function normalizeBookmarks(
   value: unknown,
@@ -2244,8 +2256,8 @@ export function normalizeBookmarks(
 }
 
 /**
- * The `bookmarks`/`bookmarkGroups` project fields for normalized input, each
- * omitted when empty so a bookmark-less project stays free of the keys.
+- The `bookmarks`/`bookmarkGroups` project fields for normalized input, each
+- omitted when empty so a bookmark-less project stays free of the keys.
  */
 function bookmarkFields(
   rawBookmarks: unknown,
@@ -2260,15 +2272,15 @@ function bookmarkFields(
 }
 
 /**
- * Coerce an untrusted (possibly hand-edited) `widgets` array into valid
- * {@link DashboardWidget} records. Drops widgets without a usable id, layer id,
- * or recognized chart type, de-duplicates by id, and keeps only the optional
- * keys that are present and well-typed (the Dashboard panel falls back to
- * sensible defaults for anything missing). Returns `null` when there is nothing
- * worth persisting, so a widget-less project stays free of the key.
+- Coerce an untrusted (possibly hand-edited) `widgets` array into valid
+- {@link DashboardWidget} records. Drops widgets without a usable id, layer id,
+- or recognized chart type, de-duplicates by id, and keeps only the optional
+- keys that are present and well-typed (the Dashboard panel falls back to
+- sensible defaults for anything missing). Returns `null` when there is nothing
+- worth persisting, so a widget-less project stays free of the key.
  *
- * @param value Raw `widgets` value from the project JSON.
- * @returns Normalized widgets, or `null` when none survive.
+- @param value Raw `widgets` value from the project JSON.
+- @returns Normalized widgets, or `null` when none survive.
  */
 export function normalizeWidgets(value: unknown): DashboardWidget[] | null {
   if (!Array.isArray(value)) return null;
@@ -2363,11 +2375,11 @@ export function normalizeWidgets(value: unknown): DashboardWidget[] | null {
 }
 
 /**
- * Clamp an untrusted dashboard column count into the supported range, falling
- * back to the default for a missing or non-finite value.
+- Clamp an untrusted dashboard column count into the supported range, falling
+- back to the default for a missing or non-finite value.
  *
- * @param value Raw `dashboardColumns` value from the project JSON.
- * @returns An integer column count within [MIN, MAX].
+- @param value Raw `dashboardColumns` value from the project JSON.
+- @returns An integer column count within [MIN, MAX].
  */
 export function normalizeDashboardColumns(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
@@ -2377,15 +2389,15 @@ export function normalizeDashboardColumns(value: unknown): number {
 }
 
 /**
- * Coerce an untrusted `interaction` block into a {@link ProjectInteraction}.
+- Coerce an untrusted `interaction` block into a {@link ProjectInteraction}.
  *
- * Layer ids are kept even when no such layer exists: the block is replayed
- * against whatever layers the project has when it opens, and the loader drops
- * the ones it cannot find. Control names are kept as written for the same
- * reason; the app ignores names it does not know.
+- Layer ids are kept even when no such layer exists: the block is replayed
+- against whatever layers the project has when it opens, and the loader drops
+- the ones it cannot find. Control names are kept as written for the same
+- reason; the app ignores names it does not know.
  *
- * @param value - Raw `interaction` value from the project JSON or the store.
- * @returns The normalized block, or null when it carries nothing to apply.
+- @param value - Raw `interaction` value from the project JSON or the store.
+- @returns The normalized block, or null when it carries nothing to apply.
  */
 export function normalizeProjectInteraction(value: unknown): ProjectInteraction | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -2561,13 +2573,13 @@ function normalizeProjectPreferences(preferences: unknown): ProjectPreferences {
 }
 
 /**
- * Keep a stored EPSG code only when it is a positive integer.
+- Keep a stored EPSG code only when it is a positive integer.
  *
- * Args:
- *   value: The stored value, of unknown shape.
+- Args:
+-   value: The stored value, of unknown shape.
  *
- * Returns:
- *   The code, or undefined for anything else.
+- Returns:
+-   The code, or undefined for anything else.
  */
 function normalizeEpsgCode(value: unknown): number | undefined {
   return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
@@ -2610,9 +2622,9 @@ function normalizeGeocodingPreferences(geocoding: unknown): ProjectPreferences["
 }
 
 /**
- * The project's ArcGIS GeocodeServer locators, dropping malformed entries and
- * duplicate ids, plus the selected locator id when it still names one. Both are
- * omitted when there are none, so older projects round-trip unchanged.
+- The project's ArcGIS GeocodeServer locators, dropping malformed entries and
+- duplicate ids, plus the selected locator id when it still names one. Both are
+- omitted when there are none, so older projects round-trip unchanged.
  */
 function normalizeGeocodingLocators(
   locators: unknown,
@@ -2660,28 +2672,28 @@ function normalizeBounds(bounds: unknown): ProjectPreferences["map"]["bounds"] {
 }
 
 /**
- * Keep a saved terrain exaggeration only when it is a finite, non-negative
- * number; anything else falls back to the renderer default.
+- Keep a saved terrain exaggeration only when it is a finite, non-negative
+- number; anything else falls back to the renderer default.
  *
- * Args:
- *   value: The raw `terrainExaggeration` from a project file.
+- Args:
+-   value: The raw `terrainExaggeration` from a project file.
  *
- * Returns:
- *   The exaggeration, or `undefined` for the default.
+- Returns:
+-   The exaggeration, or `undefined` for the default.
  */
 function normalizeTerrainExaggeration(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
 /**
- * Keep a saved terrain DEM only when it is an HTTP(S) URL, the one kind of
- * source a project can reopen on another device.
+- Keep a saved terrain DEM only when it is an HTTP(S) URL, the one kind of
+- source a project can reopen on another device.
  *
- * Args:
- *   value: The raw `terrainSource` from a project file.
+- Args:
+-   value: The raw `terrainSource` from a project file.
  *
- * Returns:
- *   The trimmed URL, or `undefined` for the built-in global terrain.
+- Returns:
+-   The trimmed URL, or `undefined` for the built-in global terrain.
  */
 function normalizeTerrainSource(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
@@ -2832,16 +2844,16 @@ function withoutLocalRasterBytes(layer: GeoLibreLayer): GeoLibreLayer {
 }
 
 /**
- * Drop a Zarr layer's request headers. They authenticate the store (a bearer
- * token, an API key), so they are credentials: the Zarr adds keep them in a
- * session-only map the renderer reads (`registerZarrHeaders` in
- * @geolibre/map), but a project saved before that change carries them on
- * `source` (opengeos/GeoLibre#2643). Not applied on parse, so such a project
- * still authenticates for the session it is opened in.
+- Drop a Zarr layer's request headers. They authenticate the store (a bearer
+- token, an API key), so they are credentials: the Zarr adds keep them in a
+- session-only map the renderer reads (`registerZarrHeaders` in
+- @geolibre/map), but a project saved before that change carries them on
+- `source` (opengeos/GeoLibre#2643). Not applied on parse, so such a project
+- still authenticates for the session it is opened in.
  *
- * @param layer - Any layer.
- * @returns The layer without `source.headers` when it is a Zarr layer, else
- *   the same object.
+- @param layer - Any layer.
+- @returns The layer without `source.headers` when it is a Zarr layer, else
+-   the same object.
  */
 function withoutZarrHeaders(layer: GeoLibreLayer): GeoLibreLayer {
   if (layer.type !== "zarr" || layer.source?.headers === undefined) return layer;
@@ -2863,19 +2875,19 @@ function withoutRuntimeGeoArrow(layer: GeoLibreLayer): GeoLibreLayer {
 }
 
 /**
- * Strip the session-only state every serializer must leave out, whether or not
- * the project came through `projectFromStore`.
+- Strip the session-only state every serializer must leave out, whether or not
+- the project came through `projectFromStore`.
  *
- * @param layer - Any layer.
- * @returns The layer as it may be written to a project file.
+- @param layer - Any layer.
+- @returns The layer as it may be written to a project file.
  */
 function portableLayer(layer: GeoLibreLayer): GeoLibreLayer {
   return withoutRuntimeGeoArrow(withoutZarrHeaders(withoutLocalRasterBytes(layer)));
 }
 
 /**
- * The path of a URL, or `""` when it does not parse (not a loadable URL). A
- * protocol-relative URL (`//host/...`) is read against https.
+- The path of a URL, or `""` when it does not parse (not a loadable URL). A
+- protocol-relative URL (`//host/...`) is read against https.
  */
 function urlPath(url: string): string {
   try {
@@ -2888,26 +2900,26 @@ function urlPath(url: string): string {
 /** Source kind of an ArcGIS I3S scene layer (`arcgis-i3s-tiles.ts` in the plugins). */
 const ARCGIS_I3S_SOURCE_KIND = "arcgis-i3s";
 /**
- * The path of an ArcGIS scene service or one of its layers:
- * `.../SceneServer`, `.../SceneServer/layers/<n>`, or a Building Scene Layer's
- * `.../layers/<n>/sublayers/<m>`. Narrower than the 3D Tiles
- * panel's `isArcgisI3sSceneLayerUrl` on purpose: a `tileset.json` stored under
- * a `SceneServer` folder, or a query that mentions one, stays a tileset.
+- The path of an ArcGIS scene service or one of its layers:
+- `.../SceneServer`, `.../SceneServer/layers/<n>`, or a Building Scene Layer's
+- `.../layers/<n>/sublayers/<m>`. Narrower than the 3D Tiles
+- panel's `isArcgisI3sSceneLayerUrl` on purpose: a `tileset.json` stored under
+- a `SceneServer` folder, or a query that mentions one, stays a tileset.
  */
 const I3S_SCENE_SERVER_PATH_RE = /\/SceneServer(\/layers\/\d+(\/sublayers\/\d+)?)?\/?$/i;
 
 /**
- * Re-file a 3D Tiles record whose URL is an ArcGIS scene service as an I3S
- * scene layer (issue #3377).
+- Re-file a 3D Tiles record whose URL is an ArcGIS scene service as an I3S
+- scene layer (issue #3377).
  *
- * The app draws a scene layer only when its source kind is `arcgis-i3s`. The
- * Python `add_3d_tiles()` used to write a SceneServer URL as a plain tileset
- * (`3d-tiles-url`), which the 3D Tiles control then loads as a `tileset.json`,
- * so nothing drew. This gives such a record the shape the app's 3D Tiles panel
- * writes (`createArcgisI3sStoreLayer`), keeping its id, name and settings.
+- The app draws a scene layer only when its source kind is `arcgis-i3s`. The
+- Python `add_3d_tiles()` used to write a SceneServer URL as a plain tileset
+- (`3d-tiles-url`), which the 3D Tiles control then loads as a `tileset.json`,
+- so nothing drew. This gives such a record the shape the app's 3D Tiles panel
+- writes (`createArcgisI3sStoreLayer`), keeping its id, name and settings.
  *
- * @param layer - A layer from a project file.
- * @returns The layer, re-filed as an I3S scene layer when it is a misfiled one.
+- @param layer - A layer from a project file.
+- @returns The layer, re-filed as an I3S scene layer when it is a misfiled one.
  */
 export function withI3sSceneLayerKind(layer: GeoLibreLayer): GeoLibreLayer {
   const url = layer.source?.url;
@@ -3235,14 +3247,14 @@ function hasRestorableSourceUrl(layer: GeoLibreLayer): boolean {
 }
 
 /**
- * Whether a layer lives only for the current session and is never written to a
- * project file. A plugin sets `metadata.sessionOnly` on a store row that mirrors
- * something it draws itself and cannot restore, such as a point cloud streamed
- * from a short-lived signed URL, so the row shows in the Layers panel while the
- * plugin runs but a reopened project carries no dead entry for it.
+- Whether a layer lives only for the current session and is never written to a
+- project file. A plugin sets `metadata.sessionOnly` on a store row that mirrors
+- something it draws itself and cannot restore, such as a point cloud streamed
+- from a short-lived signed URL, so the row shows in the Layers panel while the
+- plugin runs but a reopened project carries no dead entry for it.
  *
- * @param layer - The layer to check.
- * @returns `true` when the layer must be left out of saved projects.
+- @param layer - The layer to check.
+- @returns `true` when the layer must be left out of saved projects.
  */
 export function isSessionOnlyLayer(layer: GeoLibreLayer): boolean {
   return layer.metadata.sessionOnly === true;
@@ -3476,13 +3488,13 @@ function prepareLayerForSave(layer: GeoLibreLayer): GeoLibreLayer {
 }
 
 /**
- * The plain HTTP(S) WMS template inside the desktop app's `geolibre-wms://`
- * wrapper (its CORS-exempt native fetcher), or the tile unchanged when it is
- * not wrapped or the wrapped URL is not HTTP(S). Shared by project export and
- * the ArcGIS engine's story-export templates.
+- The plain HTTP(S) WMS template inside the desktop app's `geolibre-wms://`
+- wrapper (its CORS-exempt native fetcher), or the tile unchanged when it is
+- not wrapped or the wrapped URL is not HTTP(S). Shared by project export and
+- the ArcGIS engine's story-export templates.
  *
- * @param tile - A tile template, wrapped or not.
- * @returns The unwrapped template, or `tile` itself.
+- @param tile - A tile template, wrapped or not.
+- @returns The unwrapped template, or `tile` itself.
  */
 export function portableWmsTileUrl(tile: unknown): unknown {
   // Keep this protocol prefix in sync with WMS_TILE_PROTOCOL in the desktop
@@ -3499,17 +3511,17 @@ export function portableWmsTileUrl(tile: unknown): unknown {
 }
 
 /**
- * The store form of one project layer: its style completed from
- * {@link DEFAULT_LAYER_STYLE} and the project's top-level `styles` entry.
+- The store form of one project layer: its style completed from
+- {@link DEFAULT_LAYER_STYLE} and the project's top-level `styles` entry.
  *
- * Legacy and externally-authored projects can carry a partial top-level style
- * alongside newer fields on the layer itself. Those layer fields are kept,
- * while the top-level copy stays authoritative where it explicitly supplies a
- * value.
+- Legacy and externally-authored projects can carry a partial top-level style
+- alongside newer fields on the layer itself. Those layer fields are kept,
+- while the top-level copy stays authoritative where it explicitly supplies a
+- value.
  *
- * @param project - The project the layer belongs to (for its `styles` map).
- * @param layer - One of `project.layers`.
- * @returns A new layer record ready for the store.
+- @param project - The project the layer belongs to (for its `styles` map).
+- @param layer - One of `project.layers`.
+- @returns A new layer record ready for the store.
  */
 export function hydrateProjectLayer(
   project: Pick<GeoLibreProject, "styles">,
@@ -3684,8 +3696,8 @@ export function applyProjectToStore(project: GeoLibreProject): {
 }
 
 /**
- * Create an unlinked copy of a project, suffixed with "(copy)" by default and
- * stripped of share-specific metadata (shareId, shareUrl, etc.).
+- Create an unlinked copy of a project, suffixed with "(copy)" by default and
+- stripped of share-specific metadata (shareId, shareUrl, etc.).
  */
 export function detachProjectCopy(
   project: GeoLibreProject,
@@ -3711,9 +3723,9 @@ export function detachProjectCopy(
 }
 
 /**
- * Create a template snapshot of a project. Optionally strips data layers while
- * keeping basemap, layer groups, styles, legend config, preferences, widgets, and
- * print layout.
+- Create a template snapshot of a project. Optionally strips data layers while
+- keeping basemap, layer groups, styles, legend config, preferences, widgets, and
+- print layout.
  */
 export function createProjectTemplate(
   project: GeoLibreProject,
