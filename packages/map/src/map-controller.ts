@@ -65,6 +65,18 @@ export { TERRAIN_SETTINGS_EVENT } from "./map-controller-terrain";
 installMapTransformCompat();
 const DEFAULT_MAX_PITCH = 85;
 
+const DEFAULT_MAP_CENTER: [number, number] = (() => {
+  const raw = import.meta.env.VITE_DEFAULT_CENTER;
+  if (!raw) return [18.02453, 50.40854];
+  const [lng, lat] = raw.split(",").map(Number);
+  return Number.isFinite(lng) && Number.isFinite(lat) ? [lng, lat] : [18.02453, 50.40854];
+})();
+
+const DEFAULT_MAP_ZOOM: number = (() => {
+  const parsed = Number(import.meta.env.VITE_DEFAULT_ZOOM);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1.6;
+})();
+
 // Moved to ./map-engine so MapEngine can reference it without importing this
 // module; re-exported here because 80-odd files import it from map-controller.
 export type { BuiltInMapControl };
@@ -85,8 +97,8 @@ export class MapController extends MapControllerHighlight implements MapEngine {
   /** Whether {@link clampViewToPreferences} has a clamp queued on `moveend`. */
   private pendingViewClamp = false;
   /**
-   * The store `mapView` objects {@link markStoreEcho} recorded, until their
-   * store sync reaches {@link applyStoreView} (issue #3083).
+- The store `mapView` objects {@link markStoreEcho} recorded, until their
+- store sync reaches {@link applyStoreView} (issue #3083).
    */
   private storeEchoes = new WeakSet<MapViewState>();
   private blankBackgroundColor: string | null = null;
@@ -98,10 +110,10 @@ export class MapController extends MapControllerHighlight implements MapEngine {
       mapView?: MapViewState;
       mapPreferences?: MapPreferences;
       /**
-       * Override built-in control visibility before the controls are added.
-       * Secondary (split/grid) map panes pass `{ "layer-control": false }` so
-       * they don't mount a second layer control that would write the shared
-       * layer/basemap state back to the global store.
+- Override built-in control visibility before the controls are added.
+- Secondary (split/grid) map panes pass `{ "layer-control": false }` so
+- they don't mount a second layer control that would write the shared
+- layer/basemap state back to the global store.
        */
       controlVisibility?: Partial<Record<BuiltInMapControl, boolean>>;
     },
@@ -134,8 +146,8 @@ export class MapController extends MapControllerHighlight implements MapEngine {
         deferMapboxStyle || deferCrsStyle
           ? createBlankMapStyle()
           : resolveMapStyle(this.basemapStyleUrl),
-      center: view?.center ?? [-100, 40],
-      zoom: view?.zoom ?? 2,
+      center: view?.center ?? DEFAULT_MAP_CENTER,
+      zoom: view?.zoom ?? DEFAULT_MAP_ZOOM,
       bearing: view?.bearing ?? 0,
       pitch: view?.pitch ?? 0,
       minZoom,
@@ -240,17 +252,17 @@ export class MapController extends MapControllerHighlight implements MapEngine {
   }
 
   /**
-   * Move the camera to a story chapter view during presentation playback.
+- Move the camera to a story chapter view during presentation playback.
    *
-   * Cancels any in-progress movement first so a prior chapter's rotation cannot
-   * fight the new transition, then optionally starts a slow rotation once the
-   * move settles. Keeping this in the controller lets the presenter drive the
-   * camera without reaching into the raw MapLibre instance.
+- Cancels any in-progress movement first so a prior chapter's rotation cannot
+- fight the new transition, then optionally starts a slow rotation once the
+- move settles. Keeping this in the controller lets the presenter drive the
+- camera without reaching into the raw MapLibre instance.
    *
-   * @param location Target camera (center, zoom, pitch, bearing).
-   * @param animation MapLibre camera method to use.
-   * @param rotate When true, slowly rotate 180° after the move settles.
-   * @param onArrive Runs after the initial transition, before optional rotation.
+- @param location Target camera (center, zoom, pitch, bearing).
+- @param animation MapLibre camera method to use.
+- @param rotate When true, slowly rotate 180° after the move settles.
+- @param onArrive Runs after the initial transition, before optional rotation.
    */
   applyStoryChapterCamera(
     location: StoryChapterLocation,
@@ -321,9 +333,9 @@ export class MapController extends MapControllerHighlight implements MapEngine {
   }
 
   /**
-   * Fly the camera to a view, used for story authoring previews.
+- Fly the camera to a view, used for story authoring previews.
    *
-   * @param location Target camera (center, zoom, pitch, bearing).
+- @param location Target camera (center, zoom, pitch, bearing).
    */
   flyToView(location: StoryChapterLocation): void {
     this.storyCameraToken++;
@@ -419,8 +431,8 @@ export class MapController extends MapControllerHighlight implements MapEngine {
   }
 
   /**
-   * Set the language of the basemap's place labels (a BCP-47 tag), or null
-   * to keep the labels the style defines.
+- Set the language of the basemap's place labels (a BCP-47 tag), or null
+- to keep the labels the style defines.
    */
   setBasemapLabelLanguage(language: string | null): void {
     if (language === this.basemapLabelLanguage) return;
@@ -447,25 +459,25 @@ export class MapController extends MapControllerHighlight implements MapEngine {
   }
 
   /**
-   * Record `storeView`, the store's `mapView` object right after the map wrote
-   * its own view into the store, as an echo for {@link applyStoreView} to
-   * skip. Identity, not camera values, marks the echo: any other store write
-   * makes a new object, so a view set from outside always jumps even when its
-   * values match one the map reported.
+- Record `storeView`, the store's `mapView` object right after the map wrote
+- its own view into the store, as an echo for {@link applyStoreView} to
+- skip. Identity, not camera values, marks the echo: any other store write
+- makes a new object, so a view set from outside always jumps even when its
+- values match one the map reported.
    */
   markStoreEcho(storeView: MapViewState): void {
     this.storeEchoes.add(storeView);
   }
 
   /**
-   * Apply a store view change to the map, except an echo recorded by
-   * {@link markStoreEcho}.
+- Apply a store view change to the map, except an echo recorded by
+- {@link markStoreEcho}.
    *
-   * The map was already at an echoed view, so the jump would do nothing but
-   * stop a camera move started since: a plugin's `fitBounds` begun in (or
-   * shortly after) the `moveend` that wrote it was cancelled a render later,
-   * where it stood (issue #3083). Views set from outside (project load, undo,
-   * collaboration, a synced pane) still jump.
+- The map was already at an echoed view, so the jump would do nothing but
+- stop a camera move started since: a plugin's `fitBounds` begun in (or
+- shortly after) the `moveend` that wrote it was cancelled a render later,
+- where it stood (issue #3083). Views set from outside (project load, undo,
+- collaboration, a synced pane) still jump.
    */
   applyStoreView(view: MapViewState): void {
     if (this.storeEchoes.delete(view)) return;
@@ -474,8 +486,8 @@ export class MapController extends MapControllerHighlight implements MapEngine {
   }
 
   /**
-   * Like {@link applyView} but animates the camera (MapLibre `easeTo`) instead
-   * of jumping, for browser-style back/forward viewport navigation.
+- Like {@link applyView} but animates the camera (MapLibre `easeTo`) instead
+- of jumping, for browser-style back/forward viewport navigation.
    */
   easeToView(view: MapViewState): void {
     if (!this.map) return;
@@ -520,18 +532,18 @@ export class MapController extends MapControllerHighlight implements MapEngine {
   }
 
   /**
-   * Re-apply the current camera so the constraints {@link applyMapPreferences}
-   * just installed (min/max zoom, max pitch, max bounds) actually clamp it.
+- Re-apply the current camera so the constraints {@link applyMapPreferences}
+- just installed (min/max zoom, max pitch, max bounds) actually clamp it.
    *
-   * `applyView` gets there by jumping, and a jump *stops* an in-flight camera
-   * animation, leaving the camera wherever that animation had reached. Map
-   * preferences do change mid-animation: loading a LiDAR point cloud flips the
-   * projection preference through the deck.gl overlays' shared mercator lock
-   * from the very `load` event the plugin fires right after starting its
-   * fly-to-the-data, so that fly-to was being cancelled before it had moved a
-   * pixel and the layer never came into view. While the camera is moving,
-   * clamp once it settles instead — the setters above already constrain the
-   * animation's own target, so nothing escapes the new limits in the meantime.
+- `applyView` gets there by jumping, and a jump *stops* an in-flight camera
+- animation, leaving the camera wherever that animation had reached. Map
+- preferences do change mid-animation: loading a LiDAR point cloud flips the
+- projection preference through the deck.gl overlays' shared mercator lock
+- from the very `load` event the plugin fires right after starting its
+- fly-to-the-data, so that fly-to was being cancelled before it had moved a
+- pixel and the layer never came into view. While the camera is moving,
+- clamp once it settles instead — the setters above already constrain the
+- animation's own target, so nothing escapes the new limits in the meantime.
    */
   private clampViewToPreferences(): void {
     if (!this.map) return;
@@ -553,8 +565,8 @@ export class MapController extends MapControllerHighlight implements MapEngine {
   readView(): MapViewState {
     if (!this.map) {
       return {
-        center: [-100, 40],
-        zoom: 2,
+        center: DEFAULT_MAP_CENTER,
+        zoom: DEFAULT_MAP_ZOOM,
         bearing: 0,
         pitch: 0,
       };
@@ -571,16 +583,16 @@ export class MapController extends MapControllerHighlight implements MapEngine {
   }
 
   /**
-   * The camera's height above sea level in metres — Google Earth Pro's
-   * "Eye alt" (issue #1816). Corrected for the active body, since MapLibre
-   * computes it from the Earth-based Mercator scale.
+- The camera's height above sea level in metres — Google Earth Pro's
+- "Eye alt" (issue #1816). Corrected for the active body, since MapLibre
+- computes it from the Earth-based Mercator scale.
    *
-   * v6 split `Camera` out of `Map`, moving the transform to `_camera`; v5
-   * exposed it on the map itself, and 6.19 replaced the transform with a
-   * derived `projectedCamera` whose camera math is not exported. All three are
-   * read, and the whole chain is probed defensively: a MapLibre bump that
-   * drops or renames any of them should blank the readout, not throw inside a
-   * `moveend` handler.
+- v6 split `Camera` out of `Map`, moving the transform to `_camera`; v5
+- exposed it on the map itself, and 6.19 replaced the transform with a
+- derived `projectedCamera` whose camera math is not exported. All three are
+- read, and the whole chain is probed defensively: a MapLibre bump that
+- drops or renames any of them should blank the readout, not throw inside a
+- `moveend` handler.
    */
   readCameraAltitude(): number | null {
     const host = this.map as
@@ -686,7 +698,7 @@ export class MapController extends MapControllerHighlight implements MapEngine {
   }
 
   /** The layer's minimum render zoom (its tile source `minzoom`), if advertised
-   * — the zoom below which a tile source shows no data. */
+- — the zoom below which a tile source shows no data. */
   private getLayerMinRenderZoom(layer: GeoLibreLayer): number | null {
     for (const value of [layer.source.minzoom, layer.metadata.minzoom]) {
       if (typeof value === "number" && Number.isFinite(value) && value > 0) {
@@ -815,19 +827,19 @@ export class MapController extends MapControllerHighlight implements MapEngine {
   }
 
   /**
-   * Drop a draggable pin at `lngLat` so the user can fine-tune the position of a
-   * feature that was just placed without coordinates of its own (e.g. a
-   * non-geotagged photo dropped at the map center). Every drag reports the new
-   * position through `onMove`; clicking the pin's "Done" button (label supplied
-   * by the caller so it stays translatable) removes the pin and runs `onDone`.
+- Drop a draggable pin at `lngLat` so the user can fine-tune the position of a
+- feature that was just placed without coordinates of its own (e.g. a
+- non-geotagged photo dropped at the map center). Every drag reports the new
+- position through `onMove`; clicking the pin's "Done" button (label supplied
+- by the caller so it stays translatable) removes the pin and runs `onDone`.
    *
-   * The pin and its hint popup live outside the React tree, so the interaction
-   * survives the dialog that started it being closed. Returns a disposer that
-   * removes the pin early (e.g. if the caller needs to abort).
+- The pin and its hint popup live outside the React tree, so the interaction
+- survives the dialog that started it being closed. Returns a disposer that
+- removes the pin early (e.g. if the caller needs to abort).
    *
-   * @param lngLat - Where to drop the pin, as `[lng, lat]`.
-   * @param options - Translated labels plus the move/done callbacks.
-   * @returns A function that removes the pin and its popup.
+- @param lngLat - Where to drop the pin, as `[lng, lat]`.
+- @param options - Translated labels plus the move/done callbacks.
+- @returns A function that removes the pin and its popup.
    */
   startManualPlacement(
     lngLat: [number, number],
@@ -929,14 +941,14 @@ export class MapController extends MapControllerHighlight implements MapEngine {
   }
 
   /**
-   * Imperatively animate the camera, for the programmatic scripting API.
+- Imperatively animate the camera, for the programmatic scripting API.
    *
-   * Unlike {@link applyView} (which the store sync uses) this passes straight to
-   * MapLibre's `flyTo`, so a script can request an animated move with an explicit
-   * duration. Only the provided fields are changed; omitted camera properties
-   * keep their current value.
+- Unlike {@link applyView} (which the store sync uses) this passes straight to
+- MapLibre's `flyTo`, so a script can request an animated move with an explicit
+- duration. Only the provided fields are changed; omitted camera properties
+- keep their current value.
    *
-   * @param camera Target camera. `center` is `[lng, lat]`.
+- @param camera Target camera. `center` is `[lng, lat]`.
    */
   flyTo(camera: {
     center?: [number, number];
@@ -966,25 +978,25 @@ export class MapController extends MapControllerHighlight implements MapEngine {
   }
 
   /**
-   * Animate the map back to north-up (bearing 0), leaving the center, zoom, and
-   * pitch untouched. Mirrors MapLibre's compass-control click.
+- Animate the map back to north-up (bearing 0), leaving the center, zoom, and
+- pitch untouched. Mirrors MapLibre's compass-control click.
    */
   resetNorth(): void {
     this.map?.resetNorth();
   }
 
   /**
-   * Animate the map back to north-up and flat (bearing 0 and pitch 0), leaving
-   * the center and zoom untouched.
+- Animate the map back to north-up and flat (bearing 0 and pitch 0), leaving
+- the center and zoom untouched.
    */
   resetNorthPitch(): void {
     this.map?.resetNorthPitch();
   }
 
   /**
-   * Animate the map back to flat (pitch 0), leaving the center, zoom, and
-   * bearing untouched. The pitch counterpart to {@link resetNorth}, so the
-   * heading and tilt can be reset independently.
+- Animate the map back to flat (pitch 0), leaving the center, zoom, and
+- bearing untouched. The pitch counterpart to {@link resetNorth}, so the
+- heading and tilt can be reset independently.
    */
   resetPitch(): void {
     // Match MapLibre's native resetNorth/resetNorthPitch 1s animation so the
