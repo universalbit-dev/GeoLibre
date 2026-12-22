@@ -118,6 +118,18 @@ function assertDropZoneContract(pkg: string, classes: readonly string[], workspa
 describe("maplibre-gl", () => {
   const section = "`maplibre-gl`";
 
+  it("still defines the terrain DEM methods the elevation sampler reads", () => {
+    // Internal Terrain methods, so a text check on the published bundle.
+    const text = readPublishedText("maplibre-gl", { dir: "dist" });
+    for (const name of ["getElevationAndDEMStateForLngLat", "getDrawnElevationForLngLat"]) {
+      assert.match(
+        text,
+        new RegExp(`\\b${name}\\([^)]*\\)\\{`),
+        contractMessage("maplibre-gl", section, `Terrain no longer defines ${name}`),
+      );
+    }
+  });
+
   it("still offsets the default Marker pin by DEFAULT_MARKER_OFFSET_Y", () => {
     // Text check: the offset is assigned inside the Marker constructor, which
     // needs a DOM to run, and is not exposed on the instance's public API.
@@ -284,6 +296,22 @@ describe("@carbonplan/zarr-layer", () => {
     for (const [token, what] of [
       ["this.minZoom = minzoom", "the constructor no longer stores `minzoom` on `this.minZoom`"],
       ["zoom >= this.minZoom", "isZoomInRange no longer reads `this.minZoom`"],
+    ]) {
+      assert.ok(
+        text.includes(token),
+        contractMessage("@carbonplan/zarr-layer", section, what, "packages/plugins"),
+      );
+    }
+  });
+
+  it("keeps the private lifecycle fields a basemap swap re-attaches it through", () => {
+    const section = "`@carbonplan/zarr-layer`: private lifecycle fields";
+    const text = readPublishedText("@carbonplan/zarr-layer", { workspace: "packages/plugins" });
+    for (const [token, what] of [
+      ["this.initPromise = this.trackInit(this._onAddAsync(", "onAdd no longer sets `initPromise`"],
+      ["this.map = map;", "onAdd no longer stores the map on `this.map`"],
+      ["this.isRemoved = true", "disposal no longer sets `isRemoved`"],
+      ["this.invalidate = () =>", "onAdd no longer installs `invalidate`"],
     ]) {
       assert.ok(
         text.includes(token),
